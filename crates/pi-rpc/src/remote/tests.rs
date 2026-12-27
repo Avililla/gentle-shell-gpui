@@ -70,7 +70,7 @@ fn start_asking(dir: &Path, limits: Limits) -> (Arc<Host>, Listener) {
 
 /// Pair, not looking at the code the device would show.
 fn pair(link: &PairingLink, name: &str, identity: &Identity) -> anyhow::Result<Connection> {
-    super::pair(link, name, identity, |_| {})
+    super::pair(link, name, identity, |_| {}).map(|(connection, _)| connection)
 }
 
 /// Start pairing `identity` with `link` on its own thread: the code the
@@ -89,7 +89,8 @@ fn pair_in_background(
     std::thread::spawn(move || {
         let paired = super::pair(&link, &name, &identity, move |code| {
             let _ = shown.send(code.to_string());
-        });
+        })
+        .map(|(connection, _)| connection);
         let _ = done.send(paired);
     });
     (code, outcome)
@@ -130,6 +131,7 @@ fn reconnect(host: &Host, listener: &Listener, identity: &Identity) -> anyhow::R
         &host.identity().fingerprint(),
         identity,
     )
+    .map(|(connection, _)| connection)
 }
 
 /// A TLS session to the host as `identity`, before any message.
@@ -377,6 +379,28 @@ fn unknown_pairing_link_version_is_rejected() {
         let error = format!("{:#}", PairingLink::parse(&link).err().unwrap());
         assert!(error.contains("version"), "{error}");
     }
+}
+
+/// A device hears the `hello` its host was given, pairing and reconnecting,
+/// in this protocol's type and version whatever it was given.
+#[test]
+fn a_device_hears_the_hello_its_host_answers_with() {
+    let temp = TempDir::new("hello");
+    let (host, listener) = start(&temp.join("host"));
+    let phone = device(&temp, "phone");
+    let code = link(&host, &listener, SystemTime::now());
+    let (_, hello) = super::pair(&code, "Phone", &phone, |_| {}).unwrap();
+    assert_eq!(hello, json!({"type": "hello", "version": PROTOCOL_VERSION}));
+
+    host.answer_hello_with(json!({"type": "other", "version": 9, "exec": true}));
+    let port = listener.local_addr().port();
+    let fingerprint = host.identity().fingerprint();
+    let (_, hello) = connect("127.0.0.1", port, &fingerprint, &phone).unwrap();
+    assert_eq!(
+        hello,
+        json!({"type": "hello", "version": PROTOCOL_VERSION, "exec": true})
+    );
+    assert!(plain::runs_exec(&hello));
 }
 
 #[test]
@@ -1511,7 +1535,7 @@ mod remote_session {
         let (host, listener, client, served) = both_with(&temp, LIMITS);
         let (tab, _rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         let mut old = std::pin::pin!(tab.request(json!({"type":"get_state"})));
         let old_id = next(&served)["id"].as_str().unwrap().to_string();
@@ -1524,7 +1548,7 @@ mod remote_session {
             tab.deliver(&relay::detached("s", "the session's agent stopped"));
             served
         };
-        assert_eq!(next(&peer), relay::attach("s"));
+        assert_eq!(next(&peer), relay::paged_attach("s"));
         assert!(matches!(poll(old.as_mut()), Poll::Ready(Err(_))));
         snapshot(&tab);
         let mut fresh = std::pin::pin!(tab.request(json!({"type":"get_state"})));
@@ -1553,14 +1577,14 @@ mod remote_session {
         let (tab, rx) = RemoteSession::new("s");
         let client = Arc::new(client);
         tab.attach(client.clone());
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         // A previous tab's detach acknowledgement isn't a host-side loss.
         tab.deliver(&relay::detached("s", "the device detached"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let stopped = relay::detached("s", "the session's agent stopped");
         tab.deliver(&stopped);
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         tab.deliver(&stopped);
         tab.deliver(&relay::detached("s", "the host stopped"));
         assert!(tab.following());
@@ -1579,12 +1603,84 @@ mod remote_session {
     }
 
     #[test]
+    fn an_agent_stopped_detach_before_the_snapshot_ends_the_tab_with_its_details() {
+        let temp = TempDir::new("session-stopped-before-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let stopped = relay::detached_with_details(
+            "s",
+            "the session's agent stopped",
+            Some(7),
+            &["first line".to_string(), "second line".to_string()],
+        );
+        tab.deliver(&stopped);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "first line"));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "second line"));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The session's agent stopped: the agent exited with code 7."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(Some(7)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_agent_stopped_detach_without_details_before_the_snapshot_ends_the_tab() {
+        let temp = TempDir::new("session-stopped-before-snapshot-plain");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::detached("s", "the session's agent stopped"));
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The session's agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_detach_for_another_reason_before_the_snapshot_does_not_end_the_tab() {
+        let temp = TempDir::new("session-other-detach-before-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert!(tab.following());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_agent_stopped_detach_after_the_snapshot_still_reattaches() {
+        let temp = TempDir::new("session-stopped-after-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let stopped = relay::detached_with_details(
+            "s",
+            "the session's agent stopped",
+            Some(7),
+            &["first line".to_string()],
+        );
+        tab.deliver(&stopped);
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert!(tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECONNECTING));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn switching_to_a_closed_connection_ends_the_tab_with_the_send_error() {
         let temp = TempDir::new("session-switch-failed");
         let (host, listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let replacement = reconnect(&host, &listener, &device(&temp, "phone")).unwrap();
@@ -1609,7 +1705,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         // Far more than the old 64-item queue and a 128-item UI update.
@@ -1632,6 +1728,38 @@ mod remote_session {
         assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
     }
 
+    /// A wake without a snapshot tells the tab where the new agent's records
+    /// start, and nothing else changes: the request that woke it is still
+    /// answered. A message this version doesn't know is ignored.
+    #[test]
+    fn a_replaced_agent_reaches_the_tab_in_order_and_keeps_its_requests() {
+        let temp = TempDir::new("session-agent-replaced");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let mut waking = std::pin::pin!(tab.request(json!({"type":"prompt","message":"hi"})));
+        let id = next(&served)["id"].as_str().unwrap().to_string();
+        let record = |n: u64| json!({"type":"tool_execution_update", "n":n});
+        tab.deliver(&relay::event("s", record(1)));
+        tab.deliver(&json!({"type":"not_known_yet","session":"s"}));
+        tab.deliver(&relay::agent_replaced("s"));
+        tab.deliver(&relay::event("s", record(2)));
+        assert!(poll(waking.as_mut()).is_pending());
+        tab.deliver(&relay::response("s", &id, json!({"success":true})));
+        assert!(matches!(poll(waking.as_mut()), Poll::Ready(Ok(_))));
+        let mut seen = Vec::new();
+        while let Ok(Incoming::Event(event)) = rx.try_recv() {
+            seen.push(event);
+        }
+        assert_eq!(seen, [record(1), json!({"type":AGENT_REPLACED}), record(2)]);
+        assert!(tab.following());
+        // Nothing went to the host: no detach, no reattach.
+        assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
+    }
+
     #[test]
     fn a_lagging_tab_reattaches_for_a_fresh_snapshot_without_holding_up_its_peer() {
         let temp = TempDir::new("session-lag");
@@ -1641,7 +1769,7 @@ mod remote_session {
         let (live, rx) = RemoteSession::new("live");
         for tab in [&slow, &live] {
             tab.attach(client.clone());
-            assert_eq!(next(&served), relay::attach(tab.session()));
+            assert_eq!(next(&served), relay::paged_attach(tab.session()));
             snapshot(tab);
         }
         assert!(backlog.try_recv().is_ok());
@@ -1658,7 +1786,7 @@ mod remote_session {
         // The stale backlog goes, without an exit or a diagnostic, and the
         // tab reattaches for the current transcript.
         assert_eq!(next(&served), relay::detach("slow"));
-        assert_eq!(next(&served), relay::attach("slow"));
+        assert_eq!(next(&served), relay::paged_attach("slow"));
         assert!(slow.following());
         assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Err(_))));
         assert!(backlog.try_recv().is_err());
@@ -1687,6 +1815,273 @@ mod remote_session {
     }
 
     #[test]
+    fn an_oversized_record_keeps_the_tab_following_and_brings_it_up_to_date() {
+        let temp = TempDir::new("session-oversized");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let queued = json!({"type":"message_update", "n":"queued"});
+        tab.deliver(&relay::event("s", queued));
+        // What the host sends in place of a record over the line limit.
+        let dropped = json!({"type":"error","session":"s",
+            "message":relay::RECORD_TOO_LARGE});
+        // One huge tool result is several records in a row; the ones after
+        // the first still come before the fresh snapshot.
+        for _ in 0..3 {
+            tab.deliver(&dropped);
+        }
+        assert!(tab.following());
+        // One resync: the queue goes, and no stop reaches the tab.
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert!(rx.try_recv().is_err());
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECORD_DROPPED));
+        let after = json!({"type":"message_update", "n":"after"});
+        tab.deliver(&relay::event("s", after.clone()));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v == after));
+        assert!(rx.try_recv().is_err());
+        // Prompts still go out and come back.
+        let mut prompt = std::pin::pin!(tab.request(json!({"type":"prompt","message":"hi"})));
+        let id = next(&served)["id"].as_str().unwrap().to_string();
+        tab.deliver(&relay::response("s", &id, json!({"success":true})));
+        assert!(matches!(poll(prompt.as_mut()), Poll::Ready(Ok(_))));
+        // A later oversized record warns once more, after its own snapshot.
+        tab.deliver(&dropped);
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECORD_DROPPED));
+        assert!(rx.try_recv().is_err());
+        assert!(tab.following());
+        assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn an_oversized_replacement_snapshot_ends_the_tab_with_its_reason() {
+        let temp = TempDir::new("session-oversized-resync");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let dropped = json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE});
+        tab.deliver(&dropped);
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        // Still the ended attachment's: it comes before the detach's answer.
+        tab.deliver(&dropped);
+        assert!(tab.following());
+        tab.deliver(&relay::detached("s", "the client detached"));
+        // After it, the same error is the replacement snapshot's.
+        tab.deliver(&dropped);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: session record exceeds the relay line limit."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+    }
+
+    #[test]
+    fn a_backlog_resync_after_a_drop_still_delivers_the_warning() {
+        let temp = TempDir::new("session-oversized-backlog");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        tab.deliver(&json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE}));
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::detached("s", "the client detached"));
+        snapshot(&tab);
+        // The tab reads neither the snapshot nor the warning before it falls
+        // a backlog behind: the resync drops both.
+        let room = crate::remote::session::TAB_BACKLOG;
+        for n in 0..room {
+            tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
+        }
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert!(rx.try_recv().is_err());
+        // A huge record the ended attachment sent meanwhile stops nothing.
+        tab.deliver(&json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE}));
+        assert!(tab.following());
+        tab.deliver(&relay::detached("s", "the client detached"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECORD_DROPPED));
+        assert!(rx.try_recv().is_err());
+        assert!(tab.following());
+    }
+
+    #[test]
+    fn a_refused_attach_still_ends_the_tab() {
+        let temp = TempDir::new("session-refused");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::error(
+            &relay::attach("s"),
+            "that session hibernated",
+        ));
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: that session hibernated."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+    }
+
+    #[test]
+    fn a_refused_attach_ends_the_tab_with_the_agent_stderr_and_exit_code() {
+        let temp = TempDir::new("session-refused-details");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["exitCode"] = json!(7);
+        refusal["stderr"] = json!(["first line", "second line"]);
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "first line"));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "second line"));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(Some(7)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn malformed_stop_details_on_a_refusal_are_ignored() {
+        let temp = TempDir::new("session-refused-malformed");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "that session hibernated");
+        refusal["exitCode"] = json!("7");
+        refusal["stderr"] = json!("not an array");
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: that session hibernated."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+
+        // Non-string items inside the array are ignored, and a missing
+        // exitCode still ends the tab as before.
+        let temp = TempDir::new("session-refused-non-strings");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["stderr"] = json!(["kept", 5, null, {"at": 1}, "also kept"]);
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "kept"));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "also kept"));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_refusal_keeps_only_the_last_twelve_stderr_lines() {
+        let temp = TempDir::new("session-refused-tail");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["stderr"] = json!((1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>());
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        for i in 9..=20 {
+            let expected = format!("line {i}");
+            assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == expected));
+        }
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_full_backlog_still_ends_the_tab_with_its_exit_code_and_stderr() {
+        let temp = TempDir::new("session-full-stop-details");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let backlog = crate::remote::session::TAB_BACKLOG;
+        for n in 0..backlog {
+            tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
+        }
+        assert_eq!(rx.len(), backlog);
+        // The tab stops reading with a full backlog; the stop still carries
+        // its stderr tail and the terminal exit beyond the backlog.
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["exitCode"] = json!(7);
+        refusal["stderr"] = json!((1..=12).map(|i| format!("line {i}")).collect::<Vec<_>>());
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        let mut items = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            items.push(item);
+        }
+        let tail = &items[backlog..];
+        assert_eq!(
+            tail.len(),
+            14,
+            "the full stop tail must fit beyond the backlog"
+        );
+        for i in 1..=12 {
+            let expected = format!("line {i}");
+            assert!(
+                matches!(&tail[i - 1], Incoming::Stderr(line) if line == &expected),
+                "missing stderr line {i}"
+            );
+        }
+        assert!(matches!(&tail[12],
+            Incoming::Stderr(why) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(tail[13], Incoming::Exited(Some(7))));
+    }
+
+    #[test]
+    fn a_long_stderr_line_on_a_refusal_is_cut() {
+        let temp = TempDir::new("session-refused-cut");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["stderr"] = json!(["a".repeat(1000)]);
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        let Ok(Incoming::Stderr(line)) = rx.try_recv() else {
+            panic!("missing cut stderr line");
+        };
+        assert_eq!(line.chars().count(), 240);
+        assert!(line.starts_with(&"a".repeat(239)));
+        assert!(line.ends_with('…'));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn a_full_tab_nobody_reads_any_more_stops_following_instead_of_resyncing() {
         let temp = TempDir::new("session-full-closed");
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
@@ -1694,9 +2089,9 @@ mod remote_session {
         let client = Arc::new(client);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(client.clone());
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
-        let room = rx.capacity().expect("unbounded tab backlog") - 2;
+        let room = crate::remote::session::TAB_BACKLOG;
         for n in 0..room - 1 {
             tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
         }
@@ -1720,10 +2115,10 @@ mod remote_session {
         let client = Arc::new(client);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(client.clone());
-        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
-        let room = rx.capacity().expect("unbounded tab backlog") - 2;
+        let room = crate::remote::session::TAB_BACKLOG;
         for n in 0..room {
             tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
         }
@@ -1744,7 +2139,7 @@ mod remote_session {
         let again = reconnect(&host, &listener, &device(&temp, "phone")).unwrap();
         tab.attach(Arc::new(again));
         let peer = listener.connections().recv_blocking().unwrap();
-        assert_eq!(next(&peer), relay::attach("s"));
+        assert_eq!(next(&peer), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         assert!(rx.try_recv().is_err());

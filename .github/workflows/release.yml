@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -103,6 +103,13 @@ jobs:
           mkdir -p ~/apt-archives/partial
           APT="sudo apt-get -o Acquire::Retries=3 -o Dir::Cache::Archives=$HOME/apt-archives"
           $APT update
+          # The ubuntu-22.04 image ships libunwind-14-dev (via libc++-dev), and it
+          # Breaks: libunwind-dev, which libgstreamer1.0-dev depends on: apt fails
+          # with "held broken packages". Removing it first (libc++ follows; this
+          # build has no C++) lets apt solve, and the guard skips other images.
+          if dpkg -s libunwind-14-dev >/dev/null 2>&1; then
+            $APT remove -y libunwind-14-dev
+          fi
           $APT install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
@@ -131,8 +138,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = "target/${{ matrix.target }}/dist/gentle-shell-gpui.exe"
           $server = "target/${{ matrix.target }}/dist/gentle-shell-server.exe"
-          & ./packaging/windows/check-runtime.ps1 -Exe $exe
-          & ./packaging/windows/check-runtime.ps1 -Exe $server
+          & ./packaging/windows/check-runtime.ps1 -Exe $exe -Version $env:VERSION
+          & ./packaging/windows/check-runtime.ps1 -Exe $server -Version $env:VERSION
           New-Item -ItemType Directory -Force dist | Out-Null
           # The zip is what the in-app updater downloads: the app and the
           # server its agents run in, side by side.
@@ -151,6 +158,10 @@ jobs:
             "/DIconFile=$((Resolve-Path packaging/icons/icon.ico).Path)" `
             packaging/windows/installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = (Get-Item "dist/gentle-shell-gpui-$env:VERSION-windows-x86_64-setup.exe").VersionInfo
+          if ("$($setup.ProductName)".Trim() -ne 'Gentle Shell' -or "$($setup.ProductVersion)".Trim() -ne $env:VERSION) {
+            throw "Unexpected installer version info: '$($setup.ProductName)' '$($setup.ProductVersion)'"
+          }
           # The headless server, for install.ps1 (same static CRT).
           & ./packaging/server/package.ps1 -Version $env:VERSION -Target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -185,7 +196,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -269,5 +280,6 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "Gentle Shell $VERSION" \
+            --notes "[Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/code-signing-policy.md) · [Privacy](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/privacy.md)" \
             --generate-notes \
             "${flags[@]}"

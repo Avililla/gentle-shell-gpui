@@ -11,26 +11,37 @@ mod home;
 mod job;
 mod launch;
 mod login;
+mod process;
 mod record;
 pub mod remote;
+mod stderr_tail;
+pub mod workspace_ipc;
 
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
-    pi_package, resolve_homes, use_backend_homes,
+    pi_package, resolve_homes, this_computer_homes, use_backend_homes,
 };
-pub use login::{AuthEvent, AuthPrompt, LoginHelper, LoginMessage, PromptOption, ProviderInfo};
+pub use login::{
+    AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
+};
 
+#[cfg(windows)]
+pub use job::child_job;
 pub use job::contain;
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
-    BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, child_path, command,
-    find_program, forget_cached, forget_versions, managed_install_root, output_within, path_probe,
-    remote_backend, resolve_backend, resolve_backend_with, resolve_node, set_extensions,
-    set_extra_path, set_login_path_file, set_system_prompt, split_args, version_output,
-    version_stderr,
+    BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, bundled_install,
+    child_path, command, find_program, find_program_unaided, forget_cached, forget_versions,
+    managed_install_root, output_within, path_probe, remote_backend, resolve_backend,
+    resolve_backend_with, resolve_node, set_extensions, set_extra_path, set_login_path_file,
+    set_path_fallback, set_system_prompt, split_args, version_output, version_stderr,
 };
+#[cfg(unix)]
+pub use process::foreground_cwd;
+pub use process::{process_cwd, redirection_guard};
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
+pub use stderr_tail::StderrTail;
 
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
@@ -617,6 +628,28 @@ pub fn kill_tree(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Stop a child started in its own process group, letting it clean up: on
+/// Unix its group is asked to stop (SIGTERM) and given up to `grace` for the
+/// child to exit, then whatever is left is killed ([`kill_tree`]); on
+/// Windows it is killed at once.
+pub fn stop_tree(child: &mut Child, grace: Duration) {
+    // One that already exited was just reaped: its pid may be reused, so
+    // nothing is asked of it.
+    #[cfg(unix)]
+    if matches!(child.try_wait(), Ok(None))
+        && let Some(mut term) = signal("-TERM", &format!("-{}", child.id()))
+    {
+        let _ = term.wait();
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    kill_tree(child);
 }
 
 /// Start `kill <signal> -- <target>` (a negative target is a process

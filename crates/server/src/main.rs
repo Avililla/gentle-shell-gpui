@@ -3,6 +3,10 @@
 //! session's `gentle-shell --mode rpc`, keeps it running whether or not a
 //! client is connected, and serves the session relay
 //! (`pi_rpc::remote::relay`) on a local socket only its owner can open.
+//! A session with nothing to do can be put to sleep (`hibernate`, `host.rs`
+//! `Server::hibernate`): its agent stops, its MCP servers with it, and it
+//! stays listed, asleep, saved as such, until a client attaches to it or
+//! writes to it, which starts the agent again on its own conversation.
 //! Other machines reach it over SSH: Gentle Shell Desktop runs
 //! `ssh HOST gentle-shell-server stdio`, which joins this socket, starting
 //! the server when none runs. With `--tailnet`, or switched on from this
@@ -19,6 +23,7 @@
 //! gentle-shell-server start [OPTIONS]    serve in the background, unless one serves
 //! gentle-shell-server stop               stop the server and its sessions
 //! gentle-shell-server status             whether one serves, and its sessions
+//! gentle-shell-server phone-url          how the phone reaches this machine
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
@@ -27,10 +32,21 @@
 //! gentle-shell-server version
 //! ```
 
+mod activations;
+mod assignments;
+mod bots;
 mod bridge;
+mod earlier;
+mod engram;
+mod exec;
+mod files;
+mod history;
 mod host;
 mod hub;
+mod images;
+mod intercom;
 mod local;
+mod login;
 mod notify;
 mod pairing;
 mod paths;
@@ -38,8 +54,13 @@ mod push;
 mod role;
 mod rpc;
 mod saved;
+mod scene;
 mod service;
 mod tailnet;
+#[cfg(unix)]
+mod terminal;
+mod theme;
+mod uploads;
 mod web;
 
 use std::process::ExitCode;
@@ -56,6 +77,9 @@ Commands:
   start      Serve in the background, unless a server already runs
   stop       Stop the server and every session it runs
   status     Say whether a server runs, and list its sessions
+  phone-url  Print the `tailscale serve` command that puts phone access on
+             your tailnet (with its secret path), and the address to open
+             on your phone; or why the phone can't reach this machine
   stdio      Bridge stdin and stdout to the server, starting it if needed;
              Gentle Shell Desktop runs this over SSH
   list       List this machine's sessions: id, state, title, folder
@@ -119,7 +143,11 @@ fn main() -> ExitCode {
 fn run(command: &str) -> anyhow::Result<()> {
     let paths = paths::Paths::resolve()?;
     match command {
-        "run" => host::serve(&paths, &options()?),
+        "run" => {
+            service::drop_forwarded_agent();
+            service::use_installed_path();
+            host::serve(&paths, &options()?)
+        }
         "start" => service::start(&paths, &options()?).map(|started| {
             let endpoint = paths.endpoint.display();
             if started {
@@ -130,6 +158,7 @@ fn run(command: &str) -> anyhow::Result<()> {
         }),
         "stop" => service::stop(&paths),
         "status" => service::status(&paths),
+        "phone-url" => service::phone_url(&paths),
         "stdio" => bridge::stdio(&paths),
         "list" => match arguments().as_slice() {
             [] => service::list(&paths, false),

@@ -8,15 +8,68 @@
 //! - `GET /`, `/app.js`, `/app.css`, `/manifest.webmanifest`, `/sw.js`,
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
-//!   of the hub (`hub.rs`) on connect and on every change.
+//!   of the hub (`hub.rs`) on connect and on every change, with what the
+//!   Command center draws ([`crate::hub::center`]).
+//! - `GET /api/workspaces`: the host's saved `{owner,workspaces:[{root,name,color}]}`,
+//!   with `cwd` where the root's canonical folder reads otherwise. `owner`
+//!   keeps them: `desktop`, or `server` on a host without the app.
+//! - `POST /api/workspaces/rename` `{name,root,newName}`: `{ok:true}` from the
+//!   owner, a running Desktop or this server.
+//! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop
+//!   selection `{name,root}`; this server saves only a `{root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
-//!   `resolved` `{id}`, and `ended` `{reason}` last.
-//! - `POST /api/command` `{machine,session,command}`: the Pi response.
+//!   `resolved` `{id}`, another `snapshot` when the session hibernated and
+//!   woke, and `ended` `{reason}` last. With messages before those, a
+//!   snapshot has `historyBefore`, where to read them from.
+//! - `POST /api/command` `{machine,session,command}`: the Pi response, or
+//!   that machine's own for `{"type":"get_earlier_history","before":…}`:
+//!   `{messages,historyBefore}`, the page before that place, and for
+//!   `{"type":"save_file","name":…,"data":<base64>}`: `{path}`, where it kept
+//!   the file for the agent ([`crate::uploads`]).
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
+//! - `GET /api/session-details?machine=<id>&session=<id>`: the to-do of a
+//!   session at work, what was said about its open question, and the question
+//!   itself when the list has no room for it, `{todo?,question?,dialog?}`
+//!   ([`crate::hub::details`]), or `{error}`; it wakes no agent.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
+//! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and
+//!   `app`, whether the host has the desktop app whose theme it is.
+//! - `GET /api/theme?machine=<id>`: the theme that machine's desktop app
+//!   wears now; 404 when it has none or doesn't answer.
+//! - `GET /api/machine-themes`: `{machines:[{id,name,theme}]}`, the other
+//!   connected machines that have the desktop app.
+//! - `GET /api/themes`: `{themes,animated}`, the ones a phone can choose
+//!   instead, alike; the animated ones have a scene behind the page.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
+//! - `POST /api/restart` `{machine,session}`: start that idle session's agent
+//!   again, with its conversation, folder and launch settings; `{ok:true}`,
+//!   or `{error}`.
+//! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
+//! - `POST /api/bot-create` `{machine,name,cwd,instructions}`: create that bot
+//!   and answer `{machine,bot}` with the definition the machine now holds.
+//!   The machine's own validation decides, so a bad name, folder or set of
+//!   instructions is refused with its reason.
+//! - `GET /api/bot-assignments?machine=<id>&botId=<id>`: the bot's history.
+//! - `POST /api/bot-assignments` `{machine,botId,submissionId,text}`: the
+//!   recorded assignment, not a session or running work.
+//! - `GET /api/bot-assignment-replies?machine=<id>&botId=<id>&assignmentId=<id>`:
+//!   queued replies in append order for one assignment.
+//! - `POST /api/bot-assignment-replies` `{machine,botId,assignmentId,replyId,text}`:
+//!   the recorded reply, not delivered input or running work.
+//! - `GET /api/bot-assignment-run?machine=<id>&botId=<id>&assignmentId=<id>`:
+//!   read delivery and session availability without starting anything.
+//! - `POST /api/bot-assignment-run` `{machine,botId,assignmentId}`: explicitly
+//!   start that assignment and return the same run status projection.
+//! - `POST /api/bot-delete` `{machine,botId}`: delete that bot (its
+//!   conversations stay) and answer `{machine,botId,deleted:true}`.
+//! - `GET /api/bot-daily?machine=<id>&botId=<id>`: `{machine,botId,daily}`,
+//!   the bot's daily rule (`{workKey,text}`, with `time` and `days` when
+//!   chosen) or `null`, and `clock` (`{time,utcOffsetMinutes}`) when the
+//!   machine's server reports it.
+//! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
+//!   off with `null`; the same answer.
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -37,12 +90,12 @@
 //! before its body is, up to [`HEADERS`] headers (431 past them), and a body
 //! only with a `Content-Length` (411).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -50,6 +103,9 @@ use serde_json::{Value, json};
 
 use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
+use pi_rpc::remote::relay as wire;
+
+mod workspaces;
 
 /// The port phone access listens on unless told another.
 pub const DEFAULT_PORT: u16 = 47472;
@@ -72,9 +128,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
-/// the subscription usage, apply a profile). Settings, telemetry, sessions
-/// and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 13] = [
+/// the subscription usage, save a profile's edits, apply one to the session,
+/// resume a conversation of its project). Settings, telemetry, other
+/// projects' conversations and credentials stay with the computer.
+const DESKTOP_METHODS: [&str; 18] = [
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -86,8 +143,13 @@ const DESKTOP_METHODS: [&str; 13] = [
     "get_changes",
     "get_change_diff",
     "get_config",
+    "list_agent_definitions",
+    "get_profile_binding",
+    "save_profile",
     "apply_profile",
     "get_status",
+    "list_sessions",
+    "switch_session",
 ];
 
 /// The most headers a request may have.
@@ -110,7 +172,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 12] = [
+const FILES: [(&str, &str, &[u8]); 15] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -135,6 +197,21 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/profiles.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/profiles.js"),
+    ),
+    (
+        "/sky.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/sky.js"),
+    ),
+    (
+        "/scenes.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/scenes.js"),
     ),
     (
         "/app.css",
@@ -174,6 +251,47 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         include_bytes!("../web/badge.png"),
     ),
 ];
+
+/// Give the offline-capable shell only the static catalog text it uses, not
+/// private bot data. Keep both languages in the shell for browser selection.
+fn localized_index(template: &[u8]) -> &[u8] {
+    static INDEX: OnceLock<String> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            let catalogs = [
+                ("en", include_str!("../../core/locales/en.json")),
+                ("es", include_str!("../../core/locales/es.json")),
+            ]
+            .into_iter()
+            .map(|(language, catalog)| {
+                let mut catalog: BTreeMap<String, String> =
+                    serde_json::from_str(catalog).expect("valid interface catalog");
+                catalog.retain(|key, _| {
+                    key.starts_with("phone.bots.")
+                        || key.starts_with("phone.ui.")
+                        || key.starts_with("bots.status.")
+                        || matches!(
+                            key.as_str(),
+                            "bots.title"
+                                | "bots.reload"
+                                | "bots.unavailable"
+                                | "bots.loading"
+                                | "bots.list_failed"
+                                | "bots.empty"
+                        )
+                });
+                (language, catalog)
+            })
+            .collect::<BTreeMap<_, _>>();
+            let json = serde_json::to_string(&catalogs)
+                .expect("interface texts serialize")
+                .replace('<', "\\u003c");
+            std::str::from_utf8(template)
+                .expect("index is UTF-8")
+                .replace("<!--BOT_TEXT-->", &json)
+        })
+        .as_bytes()
+}
 
 /// Phone access listening.
 pub struct Running {
@@ -746,21 +864,62 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         }
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
+        ("GET", "/api/session-details") => session_details(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
+        ("GET", "/api/workspaces") => workspaces::catalog(hub.state()),
+        ("POST", "/api/workspaces/rename") => workspaces::rename(hub.state(), &request),
+        ("POST", "/api/workspaces/create") => workspaces::create(hub.state(), &request),
+        ("GET", "/api/bots") => bots(hub, &request),
+        ("POST", "/api/bot-create") => create_bot(hub, &request),
+        ("GET", "/api/bot-assignments") => bot_history(hub, &request),
+        ("POST", "/api/bot-assignments") => submit_bot_assignment(hub, &request),
+        ("GET", "/api/bot-assignment-replies") => bot_assignment_replies(hub, &request),
+        ("POST", "/api/bot-assignment-replies") => append_bot_assignment_reply(hub, &request),
+        ("GET", "/api/bot-assignment-run") => bot_assignment_run(hub, &request),
+        ("POST", "/api/bot-assignment-run") => start_bot_assignment(hub, &request),
+        ("GET", "/api/bot-daily") => bot_daily(hub, &request),
+        ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
+        ("POST", "/api/bot-delete") => delete_bot(hub, &request),
+        ("GET", "/api/theme") => theme(hub, &request),
+        ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
+        ("GET", "/api/themes") => Ok(crate::theme::presets()),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
         ("GET", "/api/push") => push_state(auth, &request),
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
-        (_, "/api/events" | "/api/session" | "/api/browse")
+        ("POST", "/api/restart") => restart(hub, &request),
+        (
+            _,
+            "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
+        )
+        | (
+            _,
+            "/api/bot-assignment-replies"
+            | "/api/bot-assignment-run"
+            | "/api/bot-daily"
+            | "/api/bot-delete"
+            | "/api/bot-create"
+            | "/api/theme"
+            | "/api/machine-themes"
+            | "/api/themes",
+        )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/approve" | "/api/push" | "/api/close") => {
+        | (_, "/api/session-details")
+        | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
+        | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
         }
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
         ("GET", path) => {
             let _ = match FILES.iter().find(|(served, _, _)| *served == path) {
+                Some(("/", kind, bytes)) => {
+                    send(&mut stream, 200, kind, localized_index(bytes), false)
+                }
+                Some(("/scenes.js", kind, bytes)) => {
+                    send(&mut stream, 200, kind, crate::scene::script(bytes), false)
+                }
                 Some((_, kind, bytes)) => send(&mut stream, 200, kind, bytes, false),
                 None => send(
                     &mut stream,
@@ -803,7 +962,151 @@ fn failed(failure: Failure) -> Answer {
         Failure::Unknown(why) => Err((404, why)),
         Failure::Unreachable(why) => Err((502, why)),
         Failure::Refused(why) => Ok(json!({"error": why})),
+        Failure::Unsupported(why) => Err((501, why)),
     }
+}
+
+fn bots(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    hub.bots(machine).or_else(failed)
+}
+
+fn create_bot(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 4) {
+        return Err((
+            400,
+            "expected only machine, name, cwd and instructions".into(),
+        ));
+    }
+    let fields = json!({
+        "name": text(&body, "name")?,
+        "cwd": text(&body, "cwd")?,
+        "instructions": text(&body, "instructions")?,
+    });
+    let spec = wire::BotSpec::parse(&fields).map_err(|why| (400, why))?;
+    hub.bot_create(text(&body, "machine")?, &spec)
+        .or_else(failed)
+}
+
+fn bot_history(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    hub.bot_history(machine, bot).or_else(failed)
+}
+
+fn submit_bot_assignment(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 4) {
+        return Err((
+            400,
+            "expected only machine, botId, submissionId and text".into(),
+        ));
+    }
+    hub.submit_bot_assignment(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "submissionId")?,
+        text(&body, "text")?,
+    )
+    .or_else(failed)
+}
+
+fn bot_assignment_replies(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    let assignment = request
+        .query("assignmentId")
+        .ok_or((400, "assignmentId is required".into()))?;
+    hub.bot_assignment_replies(machine, bot, assignment)
+        .or_else(failed)
+}
+
+fn append_bot_assignment_reply(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 5) {
+        return Err((
+            400,
+            "expected only machine, botId, assignmentId, replyId and text".into(),
+        ));
+    }
+    hub.append_bot_assignment_reply(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "assignmentId")?,
+        text(&body, "replyId")?,
+        text(&body, "text")?,
+    )
+    .or_else(failed)
+}
+
+fn bot_assignment_run(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    let assignment = request
+        .query("assignmentId")
+        .ok_or((400, "assignmentId is required".into()))?;
+    hub.bot_assignment_run(machine, bot, assignment, false)
+        .or_else(failed)
+}
+
+fn start_bot_assignment(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 3) {
+        return Err((400, "expected only machine, botId and assignmentId".into()));
+    }
+    hub.bot_assignment_run(
+        text(&body, "machine")?,
+        text(&body, "botId")?,
+        text(&body, "assignmentId")?,
+        true,
+    )
+    .or_else(failed)
+}
+
+fn bot_daily(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    let bot = request
+        .query("botId")
+        .ok_or((400, "botId is required".into()))?;
+    hub.bot_daily(machine, bot, None).or_else(failed)
+}
+
+fn set_bot_daily(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    let Some(daily) = body
+        .get("daily")
+        .filter(|_| body.as_object().is_some_and(|fields| fields.len() == 3))
+    else {
+        return Err((400, "expected only machine, botId and daily".into()));
+    };
+    hub.bot_daily(text(&body, "machine")?, text(&body, "botId")?, Some(daily))
+        .or_else(failed)
+}
+
+fn delete_bot(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    if body.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Err((400, "expected only machine and botId".into()));
+    }
+    hub.bot_delete(text(&body, "machine")?, text(&body, "botId")?)
+        .or_else(failed)
 }
 
 fn command(hub: &Hub, request: &Request) -> Answer {
@@ -823,6 +1126,17 @@ fn answer(hub: &Hub, request: &Request) -> Answer {
         Ok(()) => Ok(json!({"ok": true})),
         Err(failure) => failed(failure),
     }
+}
+
+/// `GET /api/session-details?machine=<id>&session=<id>[&subagent=<id>]`.
+fn session_details(hub: &Hub, request: &Request) -> Answer {
+    let asked = |name: &str| {
+        let missing = || (400, format!("{name} is missing"));
+        request.query(name).ok_or_else(missing)
+    };
+    let subagent = request.query("subagent");
+    hub.session_details(asked("machine")?, asked("session")?, subagent)
+        .or_else(failed)
 }
 
 /// The hub's notification sender, started with it the first time.
@@ -940,6 +1254,41 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
             "the phone applies a profile to its session only".into(),
         ));
     }
+    // Approving a save refreshes the machine's global routing.
+    if method == "save_profile" && params.get("confirmation").is_some() {
+        return Err((
+            403,
+            "the default profile's routing is refreshed on the computer only".into(),
+        ));
+    }
+    let known: &[&str] = match method {
+        // With a `draft`, applying to a session may write profiles.json.
+        "apply_profile" => &["profile", "mode"],
+        "save_profile" => &["profile", "draft", "base"],
+        "list_agent_definitions" | "get_profile_binding" => &[],
+        "list_sessions" => &["scope", "limit", "cursor"],
+        "switch_session" => &["scope", "id"],
+        _ => return Ok(()),
+    };
+    if matches!(method, "list_sessions" | "switch_session") && params["scope"] != "project" {
+        return Err((
+            403,
+            "the phone resumes only conversations of the session's project".into(),
+        ));
+    }
+    if let Some(other) = params
+        .as_object()
+        .and_then(|params| params.keys().find(|key| !known.contains(&key.as_str())))
+    {
+        return Err((400, format!("{method} takes no {other}")));
+    }
+    // Without a saved version (`base: null`) it would create a profile.
+    if method == "save_profile" && !(params["draft"].is_object() && params["base"].is_object()) {
+        return Err((400, "draft and base must be JSON objects".into()));
+    }
+    if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
+        return Err((400, "id must be text".into()));
+    }
     Ok(())
 }
 
@@ -947,6 +1296,16 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
 fn close(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
     match hub.close(text(&body, "machine")?, text(&body, "session")?) {
+        Ok(()) => Ok(json!({"ok": true})),
+        Err(failure) => failed(failure),
+    }
+}
+
+/// `POST /api/restart` `{machine, session}`: start the session's agent
+/// again, as it was.
+fn restart(hub: &Hub, request: &Request) -> Answer {
+    let body = body(request)?;
+    match hub.restart(text(&body, "machine")?, text(&body, "session")?) {
         Ok(()) => Ok(json!({"ok": true})),
         Err(failure) => failed(failure),
     }
@@ -960,6 +1319,22 @@ fn browse(hub: &Hub, request: &Request) -> Answer {
         .or_else(failed)
 }
 
+fn theme(hub: &Hub, request: &Request) -> Answer {
+    let Some(machine) = request.query("machine") else {
+        return Ok(crate::theme::vars());
+    };
+    match hub.theme(machine) {
+        Ok(Some(theme)) => Ok(theme),
+        Ok(None) => Err((404, "that machine has no desktop app".into())),
+        Err(
+            Failure::Unknown(why)
+            | Failure::Unreachable(why)
+            | Failure::Refused(why)
+            | Failure::Unsupported(why),
+        ) => Err((404, why)),
+    }
+}
+
 fn open(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
     match hub.open(text(&body, "machine")?, text(&body, "cwd")?) {
@@ -968,20 +1343,27 @@ fn open(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
-/// `GET /api/events`: the machines now, then again on every change.
+/// `GET /api/events`: the machines now, then again on every change, and each
+/// message told from now on, once, after the machines it is of.
 fn events(mut stream: TcpStream, hub: &Hub, stop: &AtomicBool) {
     let changes = hub.watch();
     if open_stream(&mut stream).is_err() {
         return;
     }
     let mut sent = Value::Null;
+    let mut told = hub.told();
     loop {
+        let (now, letters) = hub.told_since(told);
+        told = now;
         let machines = hub.machines();
         if machines != sent {
             if event(&mut stream, "machines", &machines).is_err() {
                 return;
             }
             sent = machines;
+        }
+        if !letters.is_empty() && event(&mut stream, "messages", &letters.into()).is_err() {
+            return;
         }
         match changes.recv_timeout(KEEP_ALIVE) {
             Ok(()) => {}
@@ -1019,20 +1401,24 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     };
     let watching = match hub.view(machine, session) {
         Ok(watching) => watching,
-        Err(Failure::Unknown(why) | Failure::Unreachable(why) | Failure::Refused(why)) => {
+        Err(
+            Failure::Unknown(why)
+            | Failure::Unreachable(why)
+            | Failure::Refused(why)
+            | Failure::Unsupported(why),
+        ) => {
             ended(&mut stream, &why);
             return;
         }
     };
-    let snapshot = &watching.snapshot;
-    let first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
-        "questions": snapshot["questions"]});
-    if event(&mut stream, "snapshot", &first).is_err() {
+    if snapshot(&mut stream, &watching.snapshot).is_err() {
         return;
     }
     loop {
         let sent = match watching.records.recv_timeout(KEEP_ALIVE) {
             Ok(message) => match message["type"].as_str() {
+                // The session hibernated and woke: another agent answers.
+                Some("snapshot") => snapshot(&mut stream, &message),
                 Some("event") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
                 Some("detached") => {
@@ -1069,12 +1455,22 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     }
 }
 
+/// The session's `snapshot` as the phone reads it.
+fn snapshot(stream: &mut TcpStream, snapshot: &Value) -> std::io::Result<()> {
+    let mut data = json!({"messages": snapshot["messages"], "state": snapshot["state"],
+        "questions": snapshot["questions"]});
+    if snapshot["historyBefore"].is_string() {
+        data["historyBefore"] = snapshot["historyBefore"].clone();
+    }
+    event(stream, "snapshot", &data)
+}
+
 fn open_stream(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
           Connection: close\r\n\r\n",
     )?;
-    stream.flush()
+    keep_alive(stream)
 }
 
 /// One Server-Sent Event: `name` with `data` as one line of JSON.
@@ -1083,9 +1479,10 @@ fn event(stream: &mut TcpStream, name: &str, data: &Value) -> std::io::Result<()
     stream.flush()
 }
 
+/// Says that the stream is alive: an event, as a page never sees a comment,
+/// and a dead connection looks open to it.
 fn keep_alive(stream: &mut TcpStream) -> std::io::Result<()> {
-    stream.write_all(b": keep-alive\n\n")?;
-    stream.flush()
+    event(stream, "alive", &json!({}))
 }
 
 /// Answer with `body` as JSON, never cached.
@@ -1113,10 +1510,14 @@ fn send(
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Bad Gateway",
     };
     let cache = if no_store {
@@ -1318,7 +1719,7 @@ mod tests {
         assert!(index.contains("href=\"app.css\""), "{index}");
         // The modules app.js imports are served too.
         let app = String::from_utf8(FILES[1].2.to_vec()).unwrap();
-        for module in ["dom.js", "rich.js", "surfaces.js"] {
+        for module in ["dom.js", "rich.js", "surfaces.js", "profiles.js"] {
             assert!(app.contains(&format!("'./{module}'")), "{module}");
             assert!(
                 FILES
@@ -1354,6 +1755,9 @@ mod tests {
             ("set_telemetry", json!({})),
             ("reload_credentials", json!({})),
             ("switch_session", json!({})),
+            ("switch_session", json!({"id": "a", "scope": "all"})),
+            ("list_sessions", json!({})),
+            ("list_sessions", json!({"scope": "all"})),
             ("get_config", json!({"store": "settings"})),
             ("get_config", json!({})),
             (
@@ -1361,6 +1765,13 @@ mod tests {
                 json!({"profile": "deep", "mode": "default"}),
             ),
             ("apply_profile", json!({"profile": "deep"})),
+            // It would refresh the global routing.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
+            ),
+            ("clear_profile_binding", json!({})),
+            ("capabilities", json!({})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
@@ -1372,5 +1783,86 @@ mod tests {
             desktop_allowed("list_jobs", &json!([1])).map_err(|(status, _)| status),
             Err(400)
         );
+    }
+
+    #[test]
+    fn the_phone_edits_a_profile_and_applies_it_with_only_the_keys_it_needs() {
+        let config = json!({"config": {"worker": {"model": "openai/beta"}}});
+        for (method, params) in [
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config}),
+            ),
+            ("list_agent_definitions", json!({})),
+            ("list_agent_definitions", Value::Null),
+            ("get_profile_binding", json!({})),
+        ] {
+            assert_eq!(desktop_allowed(method, &params), Ok(()), "{method}");
+        }
+        for (method, params) in [
+            // A draft applied to a session may be written to profiles.json.
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "draft": config, "base": config}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "save": "draft"}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "confirmation": "3f1c"}),
+            ),
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config, "mode": "default"}),
+            ),
+            // With no saved version it would create a profile.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": null}),
+            ),
+            ("save_profile", json!({"profile": "deep", "draft": config})),
+            ("save_profile", json!({"profile": "deep", "base": config})),
+            ("save_profile", Value::Null),
+            ("list_agent_definitions", json!({"path": "/x"})),
+            ("get_profile_binding", json!({"session": "other"})),
+        ] {
+            assert_eq!(
+                desktop_allowed(method, &params).map_err(|(status, _)| status),
+                Err(400),
+                "{method} {params}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_phone_lists_and_switches_conversations_of_the_sessions_project_only() {
+        for (method, params) in [
+            ("list_sessions", json!({"scope": "project"})),
+            (
+                "list_sessions",
+                json!({"scope": "project", "limit": 20, "cursor": "c"}),
+            ),
+            ("switch_session", json!({"scope": "project", "id": "5e21"})),
+        ] {
+            assert_eq!(desktop_allowed(method, &params), Ok(()), "{params}");
+        }
+        for (method, params) in [
+            ("switch_session", json!({"scope": "project"})),
+            ("switch_session", json!({"scope": "project", "id": ""})),
+            ("switch_session", json!({"scope": "project", "id": 7})),
+            (
+                "switch_session",
+                json!({"scope": "project", "id": "5e21", "path": "/x"}),
+            ),
+            ("list_sessions", json!({"scope": "project", "cwd": "/x"})),
+        ] {
+            assert_eq!(
+                desktop_allowed(method, &params).map_err(|(status, _)| status),
+                Err(400),
+                "{method} {params}"
+            );
+        }
     }
 }

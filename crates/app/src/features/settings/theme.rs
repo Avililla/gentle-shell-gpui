@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::shared::button::ActionButton;
+use gentle_core::appearance_preview::Grid;
 use gentle_core::backdrop_layout::MAX_PARALLAX;
+use gentle_core::input_style::InputStyle;
 use gentle_core::interface_size;
 use gentle_core::panel_borders::PanelBorders;
 use gentle_core::theme_decorations::ThemeDecorations;
@@ -24,7 +26,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::SettingsView;
-use super::layout::{Tone, note, section, setting, switch};
+use super::layout::{Tone, note, section, setting, stacked, switch};
+use super::miniatures;
+use super::previews::{Choice, Group, widen_note, with_summary};
+use crate::features::session::input_style;
 use crate::platform::video::{self, VideoError};
 use crate::shared::backdrop::custom::{self as custom_background, CustomBackground, MAX_DIM};
 use crate::shared::backdrop::model::{Fit, VideoSource};
@@ -469,17 +474,18 @@ impl SettingsView {
         let shown = backdrop::shown(cx);
         // Blur softens the theme's own picture or scene; a sky gradient is
         // already soft, and without a backdrop there is nothing to blur.
-        let blurrable = shown.is_some_and(|b| b.image.is_some() || b.scene.is_some());
+        let drawn = |b: &backdrop::Backdrop| b.scene.is_some() || b.layers.is_some();
+        let blurrable = shown.is_some_and(|b| b.image.is_some() || drawn(b));
         let moves = shown.is_some_and(backdrop::Backdrop::moves);
         let blur_note = match shown {
             None if active.background.is_some() => {
                 language::text(cx, "settings.appearance.theme.blur_hidden")
             }
             _ if !blurrable => language::text(cx, "settings.appearance.theme.blur_none"),
-            Some(b) if b.scene.is_some() && b.image.is_none() => {
+            Some(b) if drawn(b) && b.image.is_none() => {
                 language::text(cx, "settings.appearance.theme.blur_scene")
             }
-            Some(b) if b.scene.is_some() => {
+            Some(b) if drawn(b) => {
                 language::text(cx, "settings.appearance.theme.blur_picture_and_scene")
             }
             _ => language::text(cx, "settings.appearance.theme.blur_hint"),
@@ -521,6 +527,7 @@ impl SettingsView {
                 Some(language::text(cx, decorations_summary_key(decorations)).into()),
                 ui::segmented(
                     "theme-decorations",
+                    language::text(cx, "settings.appearance.theme.decorations"),
                     &labels,
                     ThemeDecorations::ALL.iter().position(|c| *c == decorations),
                     cx.listener(|_, index: &usize, _, cx| {
@@ -551,6 +558,7 @@ impl SettingsView {
                     .gap_2()
                     .child(ui::segmented(
                         "backdrop-motion",
+                        language::text(cx, "settings.appearance.theme.scene_motion"),
                         &labels,
                         backdrop::Motion::ALL.iter().position(|m| *m == motion),
                         cx.listener(|_, index: &usize, _, cx| {
@@ -569,6 +577,18 @@ impl SettingsView {
                                 ui::tooltip(motion_tooltip.clone()).build(window, cx)
                             }),
                     ),
+            ))
+            .child(setting(
+                language::text(cx, "settings.appearance.theme.animate_working"),
+                Some(language::text(cx, "settings.appearance.theme.animate_working_hint").into()),
+                switch(
+                    "animate-working",
+                    backdrop::animate_while_working(cx),
+                    cx.listener(|_, on: &bool, _, cx| {
+                        backdrop::set_animate_while_working(*on, cx);
+                        cx.notify();
+                    }),
+                ),
             ))
         })
         // Always offered: it covers Agent UI motion too, not only scenes.
@@ -595,6 +615,7 @@ impl SettingsView {
                 Some(language::text(cx, kisses_summary_key(choice)).into()),
                 ui::segmented(
                     "typing-kisses",
+                    language::text(cx, "settings.appearance.theme.typing_kisses"),
                     &labels,
                     TypingKisses::ALL.iter().position(|c| *c == choice),
                     cx.listener(|_, index: &usize, _, cx| {
@@ -604,37 +625,9 @@ impl SettingsView {
                 ),
             )
         })
-        .child({
-            let choice = crate::shared::panel_borders::choice(cx);
-            let labels: Vec<String> = PanelBorders::ALL
-                .iter()
-                .map(|choice| language::text(cx, borders_key(*choice)))
-                .collect();
-            setting(
-                language::text(cx, "settings.appearance.theme.panel_borders"),
-                Some(language::text(cx, borders_summary_key(choice)).into()),
-                h_flex()
-                    .gap_2()
-                    .child(ui::segmented(
-                        "panel-borders",
-                        &labels,
-                        PanelBorders::ALL.iter().position(|c| *c == choice),
-                        cx.listener(|_, index: &usize, _, cx| {
-                            crate::shared::panel_borders::set(PanelBorders::ALL[*index], cx);
-                            cx.notify();
-                        }),
-                    ))
-                    .when(choice == PanelBorders::Custom, |row| {
-                        row.child(
-                            ColorPicker::new(&self.panel_border_color.picker)
-                                .small()
-                                .accessibility_label(language::text(
-                                    cx,
-                                    "settings.appearance.theme.panel_border_color",
-                                )),
-                        )
-                    }),
-            )
+        .child(self.panel_borders_row(cx))
+        .when(Grid::QUAD.columns(self.preview_fit()).is_none(), |d| {
+            d.child(widen_note(cx))
         })
         .when(active.oled, |d| {
             d.child(div().pt_2().child(note(
@@ -649,6 +642,94 @@ impl SettingsView {
                     .child(note(Tone::Danger, format!("{scene_stopped}: {error}"))),
             )
         })
+    }
+
+    /// Panel borders: a miniature of two panels per choice, each with the
+    /// edge it draws, or the segmented control where they don't fit. Custom
+    /// adds its color picker.
+    fn panel_borders_row(&self, cx: &mut Context<Self>) -> Div {
+        let choice = crate::shared::panel_borders::choice(cx);
+        let selected = PanelBorders::ALL
+            .iter()
+            .position(|c| *c == choice)
+            .unwrap_or_default();
+        let labels: Vec<String> = PanelBorders::ALL
+            .iter()
+            .map(|choice| language::text(cx, borders_key(*choice)))
+            .collect();
+        let title = language::text(cx, "settings.appearance.theme.panel_borders");
+        let picker = (choice == PanelBorders::Custom).then(|| {
+            ColorPicker::new(&self.panel_border_color.picker)
+                .small()
+                .accessibility_label(language::text(
+                    cx,
+                    "settings.appearance.theme.panel_border_color",
+                ))
+        });
+        let row = match Grid::QUAD.columns(self.preview_fit()) {
+            Some(columns) => {
+                let choices = PanelBorders::ALL
+                    .iter()
+                    .zip(labels)
+                    .map(|(choice, label)| Choice {
+                        label: label.into(),
+                        thumb: miniatures::panel_borders(crate::shared::panel_borders::edge_of(
+                            *choice, cx,
+                        ))
+                        .into_any_element(),
+                        trailing: None,
+                    })
+                    .collect();
+                stacked(
+                    title.clone(),
+                    None,
+                    with_summary(
+                        self.choice_grid(
+                            Group::PanelBorders,
+                            columns,
+                            choices,
+                            Some(selected),
+                            |index, _, cx| {
+                                crate::shared::panel_borders::set(PanelBorders::ALL[index], cx)
+                            },
+                            cx,
+                        ),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                self.choice_summary(
+                                    Group::PanelBorders,
+                                    selected,
+                                    |index| borders_summary_key(PanelBorders::ALL[index]),
+                                    cx,
+                                )
+                                .flex_1(),
+                            )
+                            .children(picker),
+                    ),
+                )
+            }
+            None => setting(
+                title.clone(),
+                Some(language::text(cx, borders_summary_key(choice)).into()),
+                h_flex()
+                    .gap_2()
+                    .child(ui::segmented(
+                        "panel-borders",
+                        title,
+                        &labels,
+                        Some(selected),
+                        cx.listener(|_, index: &usize, _, cx| {
+                            crate::shared::panel_borders::set(PanelBorders::ALL[*index], cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .children(picker),
+            ),
+        };
+        // Every row of a settings card has the card's width: this one
+        // measures it for the page's miniatures.
+        row.relative().child(self.measure_previews(cx))
     }
 
     /// Typography: the interface size, the Reading Desk and the fonts.
@@ -692,6 +773,7 @@ impl SettingsView {
             .iter()
             .map(|f| language::text(cx, f.label_key()))
             .collect();
+        let columns = Grid::THEME.columns(self.preview_fit());
         let mut card = section(
             IconName::Sparkles,
             language::text(cx, "settings.appearance.theme.library"),
@@ -699,6 +781,8 @@ impl SettingsView {
         .child(
             v_flex()
                 .debug_selector(|| "settings-active-theme".into())
+                .relative()
+                .w_full()
                 .gap_0p5()
                 .p_3()
                 .mb_2()
@@ -715,7 +799,9 @@ impl SettingsView {
                         .text_color(ui::fg())
                         .child(active.name.clone()),
                 )
-                .child(div().text_xs().text_color(ui::muted()).child(kind)),
+                .child(div().text_xs().text_color(ui::muted()).child(kind))
+                // Full card width: measures it for the page's miniatures.
+                .child(self.measure_previews(cx)),
         )
         .child(
             h_flex()
@@ -736,6 +822,7 @@ impl SettingsView {
                 )
                 .child(ui::segmented(
                     "theme-filter",
+                    language::text(cx, "settings.appearance.theme.filter"),
                     &filters,
                     ThemeFilter::ALL.iter().position(|f| *f == filter),
                     cx.listener(|this, index: &usize, _, cx| {
@@ -744,9 +831,12 @@ impl SettingsView {
                     }),
                 )),
         );
-        let cards_of = |source: themes::Source, cx: &mut Context<Self>| -> Vec<Stateful<Div>> {
-            let state = cx.global::<themes::Themes>();
-            let entries: Vec<(usize, themes::Theme)> = state
+        let active = cx.global::<themes::Themes>().active;
+        let input = input_style::style(cx);
+        let mut shown = false;
+        for (place, (source, label)) in groups.into_iter().enumerate() {
+            let entries: Vec<(usize, themes::Theme)> = cx
+                .global::<themes::Themes>()
                 .catalog
                 .iter()
                 .enumerate()
@@ -757,22 +847,39 @@ impl SettingsView {
                 })
                 .map(|(i, t)| (i, t.clone()))
                 .collect();
-            let active = state.active;
-            entries
-                .into_iter()
-                .map(|(i, t)| theme_card(i, &t, i == active, cx))
-                .collect()
-        };
-        let mut shown = false;
-        for (source, label) in groups {
-            let cards = cards_of(source, cx);
-            if cards.is_empty() {
+            if entries.is_empty() {
                 continue;
             }
             shown = true;
+            let grid = match columns {
+                Some(columns) => {
+                    let selected = entries.iter().position(|(i, _)| *i == active);
+                    let choices = entries
+                        .iter()
+                        .map(|(i, t)| theme_choice(*i, t, input, cx))
+                        .collect();
+                    let indices: Vec<usize> = entries.into_iter().map(|(i, _)| i).collect();
+                    self.choice_grid(
+                        Group::Themes(place),
+                        columns,
+                        choices,
+                        selected,
+                        move |index, _, cx| themes::select(indices[index], cx),
+                        cx,
+                    )
+                }
+                None => div().grid().grid_cols(4).gap_2().children(
+                    entries
+                        .into_iter()
+                        .map(|(i, t)| theme_card(i, &t, i == active, cx)),
+                ),
+            };
             card = card
                 .child(div().pt_2().pb_1p5().child(ui::section_label(label)))
-                .child(div().grid().grid_cols(4).gap_2().children(cards));
+                .child(grid);
+        }
+        if columns.is_none() {
+            card = card.child(div().pt_2().child(widen_note(cx)));
         }
         if !shown {
             card = card.child(
@@ -962,6 +1069,7 @@ impl SettingsView {
             Some(language::text(cx, source.summary_key()).into()),
             ui::segmented(
                 "background-source",
+                language::text(cx, "settings.appearance.theme.background_source"),
                 &labels,
                 BackgroundSource::ALL.iter().position(|s| *s == source),
                 cx.listener(|this, index: &usize, _, cx| {
@@ -1002,13 +1110,66 @@ impl SettingsView {
             .iter()
             .map(|fit| language::text(cx, fit_key(*fit)))
             .collect();
+        let fit_selected = Fit::ALL
+            .iter()
+            .position(|f| *f == custom.fit)
+            .unwrap_or_default();
+        let fit_title = language::text(cx, "settings.appearance.theme.background_fit");
+        let fit_row = match Grid::QUAD.columns(self.preview_fit()) {
+            Some(columns) => {
+                let choices = Fit::ALL
+                    .iter()
+                    .zip(fit_labels)
+                    .map(|(fit, label)| Choice {
+                        label: label.into(),
+                        thumb: miniatures::background_fit(*fit).into_any_element(),
+                        trailing: None,
+                    })
+                    .collect();
+                stacked(
+                    fit_title.clone(),
+                    None,
+                    with_summary(
+                        self.choice_grid(
+                            Group::BackgroundFit,
+                            columns,
+                            choices,
+                            Some(fit_selected),
+                            |index, _, cx| edit_background(cx, |c| c.fit = Fit::ALL[index]),
+                            cx,
+                        ),
+                        self.choice_summary(
+                            Group::BackgroundFit,
+                            fit_selected,
+                            |index| fit_summary_key(Fit::ALL[index]),
+                            cx,
+                        ),
+                    ),
+                )
+            }
+            None => setting(
+                fit_title.clone(),
+                Some(language::text(cx, fit_summary_key(custom.fit)).into()),
+                ui::segmented(
+                    "background-fit",
+                    fit_title,
+                    &fit_labels,
+                    Some(fit_selected),
+                    cx.listener(|_, index: &usize, _, cx| {
+                        edit_background(cx, |c| c.fit = Fit::ALL[*index]);
+                        cx.notify();
+                    }),
+                ),
+            ),
+        };
         // Keeping the scene only means something when the theme has one.
         let theme_scene = cx
             .global::<themes::Themes>()
             .active_theme()
             .background
             .as_ref()
-            .is_some_and(|b| b.scene.is_some());
+            .is_some_and(|b| b.scene.is_some() || b.layers.is_some());
+        let animates = kind == MediaKind::Image && custom.fit == Fit::Cover;
         let controls = &self.custom_background;
         let mut rows = vec![
             setting(
@@ -1043,19 +1204,7 @@ impl SettingsView {
                             ),
                     ),
             ),
-            setting(
-                language::text(cx, "settings.appearance.theme.background_fit"),
-                Some(language::text(cx, fit_summary_key(custom.fit)).into()),
-                ui::segmented(
-                    "background-fit",
-                    &fit_labels,
-                    Fit::ALL.iter().position(|f| *f == custom.fit),
-                    cx.listener(|_, index: &usize, _, cx| {
-                        edit_background(cx, |c| c.fit = Fit::ALL[*index]);
-                        cx.notify();
-                    }),
-                ),
-            ),
+            fit_row,
             setting(
                 language::text(cx, "settings.appearance.theme.background_position"),
                 Some(
@@ -1070,7 +1219,26 @@ impl SettingsView {
                 language::text(cx, "settings.appearance.theme.background_dim_hint"),
                 true,
             ),
-            slider_row(
+        ];
+        if animates {
+            rows.push(setting(
+                language::text(cx, "settings.appearance.theme.background_animate"),
+                Some(
+                    language::text(cx, "settings.appearance.theme.background_animate_hint").into(),
+                ),
+                switch(
+                    "background-animate",
+                    custom.animate,
+                    cx.listener(|_, on: &bool, _, cx| {
+                        edit_background(cx, |c| c.animate = *on);
+                        cx.notify();
+                    }),
+                ),
+            ));
+        }
+        // An animated picture moves by itself, not with the pointer.
+        if !(animates && custom.animate) {
+            rows.push(slider_row(
                 language::text(cx, "settings.appearance.theme.background_parallax"),
                 &controls.parallax,
                 if custom.parallax > 0. {
@@ -1080,8 +1248,8 @@ impl SettingsView {
                 },
                 language::text(cx, "settings.appearance.theme.background_parallax_hint"),
                 true,
-            ),
-        ];
+            ));
+        }
         if theme_scene {
             rows.push(setting(
                 language::text(cx, "settings.appearance.theme.background_keep_scene"),
@@ -1173,6 +1341,9 @@ fn anchor_picker(selected: Option<usize>, cx: &mut Context<SettingsView>) -> Div
             let on = selected == Some(index);
             div()
                 .id(("background-anchor", index))
+                .role(Role::ListBoxOption)
+                .aria_label(name.clone())
+                .aria_selected(on)
                 .size(cell)
                 .flex()
                 .items_center()
@@ -1197,6 +1368,7 @@ fn anchor_picker(selected: Option<usize>, cx: &mut Context<SettingsView>) -> Div
                     edit_background(cx, |c| c.position = position);
                     cx.notify();
                 }))
+                .test_support()
         }))
     }))
 }
@@ -1462,26 +1634,80 @@ fn interface_size_row(size: u16, cx: &App) -> Div {
     )
 }
 
+/// A theme's card colors: red, yellow, green, cyan, blue, magenta, then the
+/// accent.
+fn swatches(theme: &themes::Theme) -> impl Iterator<Item = u32> {
+    [1usize, 3, 2, 6, 4, 5]
+        .map(|i| theme.ansi[i])
+        .into_iter()
+        .chain([theme.accent])
+}
+
+/// An animated theme's sky, top and bottom.
+fn sky(theme: &themes::Theme) -> Option<(u32, u32)> {
+    theme
+        .background
+        .as_ref()
+        .filter(|b| b.sky.len() > 1)
+        .map(|b| (b.sky[0], b.sky[b.sky.len() - 1]))
+}
+
+/// Share, on a theme of the app's own (`.gentletheme`).
+fn share_button(index: usize, cx: &mut Context<SettingsView>) -> ActionButton {
+    ActionButton::new(("theme-share", index))
+        .secondary()
+        .xsmall()
+        .icon(Icon::new(IconName::Share2))
+        .tooltip(language::text(cx, "settings.appearance.theme.share"))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.share_theme(index, cx);
+        }))
+}
+
+/// A theme in the library's miniatures: a pane drawn in its own palette
+/// (opaque, as its colors are), with the composer in use.
+fn theme_choice(
+    index: usize,
+    theme: &themes::Theme,
+    input: InputStyle,
+    cx: &mut Context<SettingsView>,
+) -> Choice {
+    let solid = |hex: u32| -> Hsla { rgb(hex).into() };
+    let opaque = themes::Glass {
+        transparency: 0.,
+        blur: 0.,
+        opacity: 1.,
+    };
+    Choice {
+        label: theme.name.clone().into(),
+        thumb: miniatures::theme(
+            ui::Palette::new(theme, opaque),
+            input,
+            sky(theme).map(|(top, bottom)| (solid(top), solid(bottom))),
+            swatches(theme).map(solid),
+        )
+        .into_any_element(),
+        trailing: (theme.source == themes::Source::App)
+            .then(|| share_button(index, cx).into_any_element()),
+    }
+}
+
 fn theme_card(
     index: usize,
     theme: &themes::Theme,
     selected: bool,
     cx: &mut Context<SettingsView>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let solid = |hex: u32| -> Hsla { rgb(hex).into() };
-    // Red, yellow, green, cyan, blue, magenta, then the accent.
-    let swatches = [1usize, 3, 2, 6, 4, 5]
-        .into_iter()
-        .map(|i| theme.ansi[i])
-        .chain([theme.accent]);
-    let sky = theme
-        .background
-        .as_ref()
-        .filter(|b| b.sky.len() > 1)
-        .map(|b| (b.sky[0], b.sky[b.sky.len() - 1]));
+    let swatches = swatches(theme);
+    let sky = sky(theme);
     let shareable = theme.source == themes::Source::App;
     div()
         .id(("theme-card", index))
+        .role(Role::ListBoxOption)
+        .aria_label(theme.name.clone())
+        .aria_selected(selected)
         .flex()
         .flex_col()
         .gap_1p5()
@@ -1543,20 +1769,9 @@ fn theme_card(
                 .when(selected, |d| {
                     d.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
                 })
-                .when(shareable, |d| {
-                    d.child(
-                        ActionButton::new(("theme-share", index))
-                            .secondary()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Share2))
-                            .tooltip(language::text(cx, "settings.appearance.theme.share"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.share_theme(index, cx);
-                            })),
-                    )
-                }),
+                .when(shareable, |d| d.child(share_button(index, cx))),
         )
+        .test_support()
 }
 
 #[cfg(test)]

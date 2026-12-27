@@ -7,11 +7,11 @@
 //! stays on the files. Clearing the session binding is its
 //! `clear_profile_binding` where advertised, else `/gentle:profiles clear`.
 
+use std::path::{Path, PathBuf};
+
 use gentle_core::profiles::{
-    PROFILE_EXPORT_FILE, PinRead, ProfileExport, ProfilesFile, Routing, create_profile,
-    delete_profile, duplicate_profile, normalize_routing, parse_model_ref, parse_profile_export,
-    parse_profiles, rename_profile, serialize_profile_export, serialize_profiles,
-    set_controlled_engineering, set_orchestrator_mode, update_profile,
+    PROFILE_EXPORT_FILE, PinRead, ProfileExport, ProfilesFile, Routing, normalize_routing,
+    parse_model_ref, parse_profile_export, parse_profiles, serialize_profile_export,
 };
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{
@@ -19,10 +19,11 @@ use pi_rpc::desktop_rpc::{
     ProfileNoteLevel,
 };
 
-use super::apply::{make_default, plan_make_default};
+use super::apply::{DefaultPlan, MakeDefaultOutcome, make_default, plan_make_default};
 use super::env::{ApplyAnswer, ConfigOutcome, ProfileApply};
 use super::files::{
-    fallbacks_write, files_job_start, follow_fallbacks, profiles_write, read_orchestrator_settings,
+    DiskWriteError, ProfileEdit, apply_profile_edit, fallbacks_write, files_job_start,
+    follow_fallbacks, profiles_write, read_orchestrator_settings, update_profiles_on_disk,
     write_atomic,
 };
 use super::pins::{
@@ -44,6 +45,21 @@ const APPLIED_STORES: [ConfigStore; 5] = [
     ConfigStore::ManagedAssets,
 ];
 
+/// The folder Export opens in: Gentle Shell's config home on this computer,
+/// where `/gentle:profiles import` finds it, once the homes are resolved
+/// (`None` until then); another machine's tab has none here, so `home`.
+pub(super) fn export_folder(
+    config_home: Option<&Path>,
+    remote: bool,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if remote {
+        home
+    } else {
+        config_home.map(Path::to_path_buf)
+    }
+}
+
 /// Gentle Shell's notes as one status line, in order.
 fn notes_text(notes: &[ProfileNote]) -> String {
     notes
@@ -54,11 +70,78 @@ fn notes_text(notes: &[ProfileNote]) -> String {
         .join(" ")
 }
 
+/// How Gentle Shell's `switchLiveOrchestrator` (gentle-pi
+/// `extensions/gentle-ai.ts`) says Pi refused the profile's model for want
+/// of credentials: "no authentication is configured for {provider}; this
+/// session keeps its current model."
+const NO_AUTHENTICATION: &str = "no authentication is configured for ";
+
+/// [`NO_AUTHENTICATION`] for `provider`, up to its `;`.
+fn no_authentication(provider: &str) -> String {
+    format!("{NO_AUTHENTICATION}{provider};")
+}
+
+/// [`notes_text`] without the lines saying `provider` has no
+/// authentication: the warning that replaces them says it.
+pub(super) fn notes_besides(notes: &[ProfileNote], provider: &str) -> String {
+    let said = no_authentication(provider);
+    let kept: Vec<ProfileNote> = notes
+        .iter()
+        .map(|note| ProfileNote {
+            level: note.level,
+            text: note
+                .text
+                .lines()
+                .filter(|line| !line.contains(&said))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        })
+        .collect();
+    notes_text(&kept)
+}
+
+/// The provider whose missing sign-in keeps the session off the profile's
+/// `orchestrator` (provider, id), from `current` (the session's model, when
+/// known): Gentle Shell's notes say it has no authentication for it
+/// ([`NO_AUTHENTICATION`]), or, for Use in this session (`mode`), that
+/// provider offers none of the session's models (`providers`, once
+/// reported). Make default touches the session only as its notes say.
+/// `None` when the session is on the orchestrator or a sign-in isn't why.
+pub(super) fn missing_sign_in(
+    orchestrator: (&str, &str),
+    current: Option<(&str, &str)>,
+    providers: &[&str],
+    notes: &[ProfileNote],
+    mode: ProfileApplyMode,
+) -> Option<String> {
+    let provider = orchestrator.0;
+    if current == Some(orchestrator) {
+        return None;
+    }
+    let said = no_authentication(provider);
+    let told = notes.iter().any(|note| note.text.contains(&said));
+    let unoffered = mode == ProfileApplyMode::Session
+        && !providers.is_empty()
+        && !providers.contains(&provider);
+    (told || unoffered).then(|| provider.to_string())
+}
+
 impl ProfilesView {
-    /// Write `next` to profiles.json (or replace the `profiles` store over
-    /// RPC), then adopt it.
+    /// Adopt a freshly read `ProfilesFile` from disk, keeping the selection
+    /// and its unsaved edits as a load does (`apply_loaded`).
+    fn adopt_disk_file(&mut self, latest: ProfilesFile) {
+        let dirty = self.change_count() > 0;
+        self.file = latest;
+        self.reselect(dirty);
+    }
+
+    /// Write one profile edit to profiles.json (re-reading the file first on
+    /// the direct-file path so changes from another session survive) or replace
+    /// the `profiles` store over RPC (guarded by `expected_revision`), then
+    /// adopt the resulting store.
     fn write_store(
         &mut self,
+        edit: ProfileEdit,
         next: ProfilesFile,
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
@@ -92,17 +175,38 @@ impl ProfilesView {
             return;
         }
         let Some(env) = self.env.clone() else { return };
-        let text = serialize_profiles(&next);
+        let base = self.file.clone();
         self.run_io(
             cx,
-            move || write_atomic(&env.profiles_path(), &text).map_err(|e| e.to_string()),
+            move || update_profiles_on_disk(&env.profiles_path(), &base, &edit),
             move |this, result, cx| match result {
-                Ok(()) => {
-                    this.file = next;
+                Ok(merged) => {
+                    this.file = merged;
                     cx.emit(ProfilesEvent::Changed);
                     done(this, cx);
                 }
-                Err(error) => this.say(
+                Err(DiskWriteError::Conflict { latest }) => {
+                    // Unsaved edits survive only on a profile that still
+                    // exists; adopting a file without it drops them.
+                    let suffix = if this.change_count() > 0
+                        && this.selected.as_ref().is_some_and(|s| !latest.has(s))
+                    {
+                        "profiles.error.conflict_deleted_suffix"
+                    } else {
+                        "profiles.error.conflict_suffix"
+                    };
+                    this.adopt_disk_file(*latest);
+                    this.say(
+                        format!(
+                            "{}{}{}",
+                            language::text(cx, "profiles.error.conflict_prefix"),
+                            ConfigStore::Profiles,
+                            language::text(cx, suffix)
+                        ),
+                        Tone::Bad,
+                    );
+                }
+                Err(DiskWriteError::Failed(error)) => this.say(
                     format!(
                         "{} {error}",
                         language::text(cx, "profiles.say.written_failed_prefix")
@@ -114,9 +218,9 @@ impl ProfilesView {
     }
 
     /// The draft (routing, orchestrator mode and Controlled Engineering) as
-    /// the store would hold it
-    /// (create or update), or `None` when it already matches.
-    fn saved_draft(&self) -> Result<Option<ProfilesFile>, String> {
+    /// the edit and resulting store (create or update), or `None` when it
+    /// already matches.
+    fn saved_draft(&self) -> Result<Option<(ProfileEdit, ProfilesFile)>, String> {
         let Some(name) = &self.selected else {
             return Ok(None);
         };
@@ -130,13 +234,13 @@ impl ProfilesView {
         if stored.as_ref() == Some(&normalized) && workflow_saved {
             return Ok(None);
         }
-        let next = if self.file.has(name) {
-            update_profile(&self.file, name, self.draft.clone())?
-        } else {
-            create_profile(&self.file, name, self.draft.clone())?
+        let edit = ProfileEdit::Save {
+            name: name.clone(),
+            config: self.draft.clone(),
+            mode: self.draft_mode,
+            controlled: self.draft_controlled,
         };
-        let next = set_orchestrator_mode(&next, name, self.draft_mode)?;
-        set_controlled_engineering(&next, name, self.draft_controlled).map(Some)
+        apply_profile_edit(&self.file, &edit).map(|next| Some((edit, next)))
     }
 
     /// Save pending edits, then continue with `then` (told whether it saved).
@@ -154,7 +258,7 @@ impl ProfilesView {
                 Tone::Bad,
             ),
             Ok(None) => then(self, false, cx),
-            Ok(Some(next)) => self.write_store(next, cx, move |this, cx| {
+            Ok(Some((edit, next))) => self.write_store(edit, next, cx, move |this, cx| {
                 this.stored = this.draft.clone();
                 this.stored_mode = this.draft_mode;
                 this.stored_controlled = this.draft_controlled;
@@ -210,6 +314,16 @@ impl ProfilesView {
             });
             return;
         }
+        // Another machine's session only ever gets a model from its own
+        // store: never one read from this computer's files. Say why not.
+        if let Some(machine) = self.machine.clone()
+            && !self.is_rpc()
+        {
+            let why = self.remote_reason(&machine, cx);
+            self.say(why, Tone::Bad);
+            cx.notify();
+            return;
+        }
         self.save_then(cx, move |this, saved, cx| {
             let orchestrator = this.draft.orchestrator();
             let model = orchestrator
@@ -234,14 +348,18 @@ impl ProfilesView {
                 ),
                 None => language::text(cx, "profiles.say.orchestrator_untouched"),
             };
-            this.say(
-                format!(
-                    "{prefix}{}{name}{}{live}",
-                    language::text(cx, "profiles.say.using_prefix"),
-                    language::text(cx, "profiles.say.using_suffix")
-                ),
-                Tone::Good,
+            let text = format!(
+                "{prefix}{}{name}{}{live}",
+                language::text(cx, "profiles.say.using_prefix"),
+                language::text(cx, "profiles.say.using_suffix")
             );
+            match model
+                .as_ref()
+                .and_then(|model| this.cannot_switch(model, cx))
+            {
+                Some(why) => this.warn_sign_in(format!("{text} {why}")),
+                None => this.say(text, Tone::Good),
+            }
             cx.emit(ProfilesEvent::UseInSession {
                 profile: name,
                 model,
@@ -270,6 +388,15 @@ impl ProfilesView {
             });
             return;
         }
+        // Make default without `apply_profile` writes the files and Pi's
+        // settings from here: never another machine's.
+        if let Some(machine) = &self.machine {
+            let text =
+                language::text(cx, "profiles.error.remote_no_apply").replace("{machine}", machine);
+            self.say(text, Tone::Bad);
+            cx.notify();
+            return;
+        }
         self.save_then(cx, move |this, saved, cx| {
             let Some(env) = this.env.clone() else { return };
             let file = this.file.clone();
@@ -292,7 +419,7 @@ impl ProfilesView {
         });
     }
 
-    pub(super) fn make_default(&mut self, name: String, cx: &mut Context<Self>) {
+    pub(super) fn make_default(&mut self, plan: DefaultPlan, cx: &mut Context<Self>) {
         let Some(env) = self.env.clone() else { return };
         // Make default writes profiles.json itself, so on the RPC path it
         // must not race the Shell's writer in either direction: it starts
@@ -312,7 +439,7 @@ impl ProfilesView {
         self.run_io(
             cx,
             move || {
-                let outcome = make_default(&env, &file, &name);
+                let outcome = make_default(&env, &file, &plan);
                 (
                     outcome,
                     read_pin_status(&env.cwd),
@@ -340,8 +467,8 @@ impl ProfilesView {
                 }
                 this.pi_default = pi_default;
                 match outcome {
-                    Ok(outcome) => {
-                        this.file = outcome.file;
+                    Ok(MakeDefaultOutcome::Applied(outcome)) => {
+                        this.adopt_disk_file(outcome.file);
                         this.say(outcome.message, Tone::Good);
                         cx.emit(ProfilesEvent::Changed);
                         if let Some(entry) = outcome.orchestrator
@@ -352,6 +479,16 @@ impl ProfilesView {
                                 thinking: entry.thinking,
                             });
                         }
+                    }
+                    Ok(MakeDefaultOutcome::Reconfirm { file, plan, notice }) => {
+                        this.adopt_disk_file(file);
+                        this.say(notice, Tone::Info);
+                        this.confirm = Some(Confirm::MakeDefault(plan));
+                    }
+                    Ok(MakeDefaultOutcome::Missing { file, message }) => {
+                        this.adopt_disk_file(file);
+                        this.say(message, Tone::Bad);
+                        cx.emit(ProfilesEvent::Changed);
                     }
                     Err(error) => {
                         this.say(error, Tone::Bad);
@@ -416,16 +553,28 @@ impl ProfilesView {
             ApplyAnswer::Done { applied, notes } => {
                 let text = notes_text(&notes);
                 if applied {
-                    let text = if text.is_empty() {
-                        format!(
-                            "{}{name}{}",
-                            language::text(cx, "profiles.say.applied_prefix"),
-                            language::text(cx, "profiles.say.named_suffix")
-                        )
-                    } else {
-                        text
-                    };
-                    self.say(text, Tone::Good);
+                    match self.stays_without_sign_in(&name, &notes, mode, cx) {
+                        Some((warning, provider)) => {
+                            let rest = notes_besides(&notes, &provider);
+                            self.warn_sign_in(if rest.is_empty() {
+                                warning
+                            } else {
+                                format!("{warning} {rest}")
+                            });
+                        }
+                        None => {
+                            let text = if text.is_empty() {
+                                format!(
+                                    "{}{name}{}",
+                                    language::text(cx, "profiles.say.applied_prefix"),
+                                    language::text(cx, "profiles.say.named_suffix")
+                                )
+                            } else {
+                                text
+                            };
+                            self.say(text, Tone::Good);
+                        }
+                    }
                     cx.emit(ProfilesEvent::Changed);
                     if mode == ProfileApplyMode::Default {
                         self.refresh_after_shell_apply(cx);
@@ -454,6 +603,87 @@ impl ProfilesView {
         cx.notify();
     }
 
+    /// `profile` applied (`mode`), but the tab's session stays off its
+    /// orchestrator for want of a sign-in on its machine (see
+    /// [`missing_sign_in`]): the warning saying so, and that provider.
+    fn stays_without_sign_in(
+        &self,
+        profile: &str,
+        notes: &[ProfileNote],
+        mode: ProfileApplyMode,
+        cx: &App,
+    ) -> Option<(String, String)> {
+        let (provider, id) = self
+            .file
+            .get(profile)
+            .and_then(Routing::orchestrator)
+            .and_then(|entry| entry.model.as_deref())
+            .and_then(parse_model_ref)?;
+        let session = self.session.as_ref()?.read(cx);
+        let (on, on_id, current) = session.current_model()?;
+        let choices = session.model_choices();
+        let providers: Vec<&str> = choices.iter().map(|m| m.provider.as_str()).collect();
+        let missing = missing_sign_in(
+            (&provider, &id),
+            Some((&on, &on_id)),
+            &providers,
+            notes,
+            mode,
+        )?;
+        let key = match mode {
+            ProfileApplyMode::Session => "profiles.say.no_sign_in",
+            ProfileApplyMode::Default => "profiles.say.no_sign_in_default",
+        };
+        let text = language::text(cx, key)
+            .replace("{profile}", profile)
+            .replace("{current}", &current)
+            .replace("{machine}", &self.machine_label(cx))
+            .replace("{provider}", &missing);
+        Some((text, missing))
+    }
+
+    /// Before the screen's own `set_model` switch to `model` (provider,
+    /// id): why it can't, when that provider offers none of the session's
+    /// models (once reported).
+    fn cannot_switch(&self, (provider, id): &(String, String), cx: &App) -> Option<String> {
+        let session = self.session.as_ref()?.read(cx);
+        let choices = session.model_choices();
+        let providers: Vec<&str> = choices.iter().map(|m| m.provider.as_str()).collect();
+        let missing = missing_sign_in(
+            (provider, id),
+            None,
+            &providers,
+            &[],
+            ProfileApplyMode::Session,
+        )?;
+        Some(
+            language::text(cx, "profiles.say.cannot_switch")
+                .replace("{model}", &format!("{provider}/{id}"))
+                .replace("{machine}", &self.machine_label(cx))
+                .replace("{provider}", &missing),
+        )
+    }
+
+    /// The tab's machine by name, or this computer.
+    pub(super) fn machine_label(&self, cx: &App) -> String {
+        match &self.machine {
+            Some(machine) => machine.clone(),
+            None => language::text(cx, "profiles.say.this_computer"),
+        }
+    }
+
+    /// Show `text` as a warning that offers Sign in.
+    fn warn_sign_in(&mut self, text: String) {
+        self.say(text, Tone::Warn);
+        self.sign_in = true;
+    }
+
+    /// Sign in, from the status line: the tab's machine's Sign in screen
+    /// (this computer's for a local tab).
+    pub(crate) fn press_sign_in(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ProfilesEvent::SignIn);
+    }
+
     /// Gentle Shell's Make default wrote the stores and Pi's settings: read
     /// them again, so the screen and the next write follow what it left.
     fn refresh_after_shell_apply(&mut self, cx: &mut Context<Self>) {
@@ -462,7 +692,7 @@ impl ProfilesView {
     }
 
     pub(super) fn toggle_repo_pin(&mut self, cx: &mut Context<Self>) {
-        let (Some(name), Some(env)) = (self.selected.clone(), self.env.clone()) else {
+        let Some(name) = self.selected.clone() else {
             return;
         };
         if self.is_rpc() {
@@ -484,6 +714,9 @@ impl ProfilesView {
             });
             return;
         }
+        let Some(env) = self.env.clone() else {
+            return;
+        };
         self.save_then(cx, move |this, _, cx| {
             let shown = name.clone();
             this.run_io(
@@ -671,15 +904,11 @@ impl ProfilesView {
         self.confirm = None;
         match leave {
             Leave::Switch(name) => {
-                self.select(Some(name.clone()), false);
-                self.say(
-                    format!(
-                        "{}{name}{}",
-                        language::text(cx, "profiles.say.showing_prefix"),
-                        language::text(cx, "profiles.say.named_suffix")
-                    ),
-                    Tone::Info,
-                );
+                self.library.editing = true;
+                self.select(Some(name), false);
+                // The last message was about the profile before.
+                self.status = None;
+                self.sign_in = false;
             }
             Leave::Close => cx.emit(ProfilesEvent::Close),
             Leave::New => self.open_name(NameMode::New, window, cx),
@@ -706,12 +935,16 @@ impl ProfilesView {
         let Some(mode) = self.name_mode else { return };
         let answer = self.name_input.read(cx).value().trim().to_string();
         let current = self.selected.clone().unwrap_or_default();
-        let result = match mode {
+        let result: Result<(ProfileEdit, ProfilesFile, String), String> = match mode {
             NameMode::New if answer.is_empty() => {
                 Err(language::text(cx, "profiles.name.no_name_new"))
             }
             NameMode::New => {
-                create_profile(&self.file, &answer, Routing::default()).map(|f| (f, answer.clone()))
+                let edit = ProfileEdit::Create {
+                    name: answer.clone(),
+                    config: Routing::default(),
+                };
+                apply_profile_edit(&self.file, &edit).map(|f| (edit, f, answer.clone()))
             }
             NameMode::Duplicate => {
                 let to = if answer.is_empty() {
@@ -719,7 +952,11 @@ impl ProfilesView {
                 } else {
                     answer.clone()
                 };
-                duplicate_profile(&self.file, &current, &to).map(|f| (f, to))
+                let edit = ProfileEdit::Duplicate {
+                    from: current.clone(),
+                    to: to.clone(),
+                };
+                apply_profile_edit(&self.file, &edit).map(|f| (edit, f, to))
             }
             NameMode::Rename if answer.is_empty() => Err(format!(
                 "{}{current}{}",
@@ -727,20 +964,25 @@ impl ProfilesView {
                 language::text(cx, "profiles.name.no_name_rename_suffix")
             )),
             NameMode::Rename => {
-                rename_profile(&self.file, &current, &answer).map(|f| (f, answer.clone()))
+                let edit = ProfileEdit::Rename {
+                    from: current.clone(),
+                    to: answer.clone(),
+                };
+                apply_profile_edit(&self.file, &edit).map(|f| (edit, f, answer.clone()))
             }
         };
         self.name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         match result {
             Err(error) => self.say(error, Tone::Bad),
-            Ok((next, name)) => {
+            Ok((edit, next, name)) => {
                 self.name_mode = None;
                 let from = current.clone();
-                self.write_store(next, cx, move |this, cx| match mode {
+                self.write_store(edit, next, cx, move |this, cx| match mode {
                     NameMode::Rename => {
                         let keep = this.change_count() > 0;
                         this.select(Some(name.clone()), keep);
+                        this.reveal_selected();
                         this.say(
                             format!(
                                 "{}{from}{}{name}{}",
@@ -799,7 +1041,9 @@ impl ProfilesView {
                         }
                     }
                     NameMode::New | NameMode::Duplicate => {
+                        this.library.editing = true;
                         this.select(Some(name.clone()), false);
+                        this.reveal_selected();
                         let message = if mode == NameMode::New {
                             format!(
                                 "{}{name}{}",
@@ -872,7 +1116,8 @@ impl ProfilesView {
 
     pub(super) fn delete(&mut self, name: String, cx: &mut Context<Self>) {
         self.confirm = None;
-        match delete_profile(&self.file, &name) {
+        let edit = ProfileEdit::Delete { name: name.clone() };
+        match apply_profile_edit(&self.file, &edit) {
             Err(error) => self.say(
                 format!(
                     "{} {error}",
@@ -880,7 +1125,7 @@ impl ProfilesView {
                 ),
                 Tone::Bad,
             ),
-            Ok(next) => self.write_store(next, cx, move |this, cx| {
+            Ok(next) => self.write_store(edit, next, cx, move |this, cx| {
                 let first = this.file.names().next().map(str::to_string);
                 this.select(first, false);
                 this.say(
@@ -912,7 +1157,10 @@ impl ProfilesView {
     }
 
     fn export_saved(&mut self, cx: &mut Context<Self>) {
-        let (Some(name), Some(env)) = (self.selected.clone(), self.env.clone()) else {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        let Some(folder) = self.export_location() else {
             return;
         };
         let Some(config) = self.file.get(&name) else {
@@ -934,7 +1182,7 @@ impl ProfilesView {
         };
         // Gentle Shell's own export path by default, so `/gentle:profiles
         // import` in a terminal finds it.
-        let picked = cx.prompt_for_new_path(&env.config_home, Some(PROFILE_EXPORT_FILE));
+        let picked = cx.prompt_for_new_path(&folder, Some(PROFILE_EXPORT_FILE));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
@@ -969,6 +1217,15 @@ impl ProfilesView {
             });
         })
         .detach();
+    }
+
+    /// Where Export opens: see [`export_folder`].
+    pub(super) fn export_location(&self) -> Option<PathBuf> {
+        export_folder(
+            self.env.as_ref().map(|env| env.config_home.as_path()),
+            self.machine.is_some(),
+            dirs::home_dir(),
+        )
     }
 
     /// Save pending edits, then read a profile export the user picks and
@@ -1033,12 +1290,11 @@ impl ProfilesView {
             dropped,
         } = export;
         let routes = config.iter().count();
-        let next = if self.file.has(&name) {
-            update_profile(&self.file, &name, config)
-        } else {
-            create_profile(&self.file, &name, config)
+        let edit = ProfileEdit::Import {
+            name: name.clone(),
+            config,
         };
-        match next {
+        match apply_profile_edit(&self.file, &edit) {
             Err(error) => self.say(
                 format!(
                     "{} {error}",
@@ -1046,8 +1302,10 @@ impl ProfilesView {
                 ),
                 Tone::Bad,
             ),
-            Ok(next) => self.write_store(next, cx, move |this, cx| {
+            Ok(next) => self.write_store(edit, next, cx, move |this, cx| {
+                this.library.editing = true;
                 this.select(Some(name.clone()), false);
+                this.reveal_selected();
                 let mut message = format!(
                     "{}{name}{}{routes} {}).",
                     language::text(cx, "profiles.import.imported_prefix"),
@@ -1124,6 +1382,7 @@ impl ProfilesView {
     pub(super) fn proceed_without_window(&mut self, leave: Leave, cx: &mut Context<Self>) {
         match leave {
             Leave::Switch(name) => {
+                self.library.editing = true;
                 self.select(Some(name.clone()), false);
                 self.say(
                     format!(

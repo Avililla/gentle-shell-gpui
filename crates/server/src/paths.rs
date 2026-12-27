@@ -53,6 +53,54 @@ impl Paths {
         }
     }
 
+    /// Exclusive lock file held by `host::serve` while it owns this state
+    /// directory.
+    pub fn state_lock(&self) -> PathBuf {
+        self.dir.join("server.lock")
+    }
+
+    /// Exclusive lock file held by the running listener for its lifetime after
+    /// its endpoint is published.
+    pub fn lock(&self) -> PathBuf {
+        self.dir.join("server.endpoint.lock")
+    }
+
+    /// Exclusive lock file held only while `Listener::bind` publishes the
+    /// endpoint and acquires `server.endpoint.lock`.
+    pub fn bind_lock(&self) -> PathBuf {
+        self.dir.join("server.bind.lock")
+    }
+
+    /// The private bot definitions owned by this server.
+    pub fn bots(&self) -> PathBuf {
+        self.dir.join("bots.json")
+    }
+
+    /// Private history for a validated server-issued bot id.
+    pub fn bot_assignments(&self, bot_id: &str) -> PathBuf {
+        self.dir.join(format!("bot-{bot_id}-assignments.json"))
+    }
+
+    /// The owner's daily activation rule and reconciliation checkpoint for this bot.
+    pub fn bot_daily(&self, bot_id: &str) -> PathBuf {
+        self.dir.join(format!("bot-{bot_id}-daily.json"))
+    }
+
+    /// Every file the server keeps for this bot: its assignment list, replies,
+    /// run records and daily rule share the `bot-<id>-` prefix.
+    pub fn bot_files(&self, bot_id: &str) -> Result<Vec<PathBuf>> {
+        let prefix = format!("bot-{bot_id}-");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let belongs = entry.file_name().to_string_lossy().starts_with(&prefix);
+            if belongs && entry.file_type()?.is_file() {
+                files.push(entry.path());
+            }
+        }
+        Ok(files)
+    }
+
     /// Create the folder, readable by its owner only. On Windows a folder
     /// in `%LOCALAPPDATA%` already is, by the profile's inherited access.
     pub fn create(&self) -> Result<()> {

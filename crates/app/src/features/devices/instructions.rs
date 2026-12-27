@@ -3,12 +3,13 @@
 //! `gentle-open`; with "Agents can use devices" on, simulators and
 //! emulators open in the device panel with `gentle-device` and are driven
 //! with `agent-device`; and app themes go in the app's themes folder. The
-//! point is that the user watches everything inside the app; nothing opens
-//! a separate browser, Simulator or emulator window.
+//! point is that the user can watch the default workflow inside the app;
+//! browser validation can use alternatives when requested or needed.
 
 use std::path::{Path, PathBuf};
 
 use crate::features::setup::devices::Prefs;
+use crate::shared::backdrop;
 
 const PAGES: &str = "\
 ## Gentle Shell app: pages and devices
@@ -16,9 +17,9 @@ const PAGES: &str = "\
 You run inside the Gentle Shell desktop app, where the user watches what you open.
 
 - Web pages (a dev server, a preview, docs): run `gentle-open <url>`; the page opens where the user \
-chose (the app's browser unless they picked their own). Never use `open`, `xdg-open`, `start` or \
-launch a browser yourself.
-- To use a page yourself (check a UI, fill a form, read what it shows), drive it in the app with \
+chose (the app's browser unless they picked their own). Never use `open`, `xdg-open` or `start` \
+to open pages for the user.
+- To use a page yourself (check a UI, fill a form, read what it shows), prefer driving it in the app with \
 `gentle-browser` (or the `browser` tool when you have it): `gentle-browser open <url> --name app`, \
 then `snapshot app` (an outline with refs like e12), `click app e12`, `fill app e5 \"text\"`, \
 `press app Enter`, `wait app \"text/Saved\"`, `eval app \"document.title\"`, `screenshot app` (a PNG \
@@ -26,9 +27,11 @@ path to look at). Targets are refs, `text/…`, `aria/[role/]name`, `xpath/…` 
 use the Agent profile, apart from the user's sign-ins; `--profile shared` uses theirs. \
 `gentle-browser tabs` lists every page, the user's too; `release <tab>` hands one back. After a \
 click in a single-page app, `wait` for what you expect before reading the page. Run \
-`gentle-browser` alone for every command. To look at or use a page yourself, don't start Playwright, \
-Puppeteer or a browser of your own; the project's own test suites (`npx playwright test`, Cypress) run \
-as usual.
+`gentle-browser` alone for every command. If the user requests another browser validation tool, or \
+the integrated browser cannot meet the task's needs, use an available suitable alternative while \
+respecting user sessions and existing security boundaries. If no suitable tool is available, say so \
+instead of claiming the validation passed. The project's own test suites \
+(`npx playwright test`, Cypress) run as usual.
 - To check a desktop app you build (a GUI, an Electron or native app), use the `screen` tool or \
 `gentle-screen`: `gentle-screen launch -- <command>` starts it and prints its window, `screenshot \
 --window <id>` shows it to you, `click <id> <x> <y>` (pixels of that screenshot), `type <id> \"text\"`, \
@@ -58,13 +61,14 @@ fn themes(dir: &Path) -> String {
     format!(
         "\
 - App themes: when the user asks you to theme, restyle or decorate this app itself (its colors, an \
-animated background or scene like falling petals, a koi pond, rain), first read `{guide}` and two \
-similar examples in `{examples}`, then write the theme (and its scene) into `{dir}`. A few seconds \
-after each save, look at `{previews}/<stem>.png` (four moments of the scene) and read \
-`{previews}/<stem>.txt` (frame cost, frame rate, errors); fix and repeat until it looks good and runs \
-at full rate. If the active theme's scene fails, `{error}` says why. Shapes drawn in code look like \
-illustrations: when the user wants something realistic, ask them for a picture and make its own pixels \
-move with `effects` (water flowing, leaves swaying), reading coordinates off `{previews}/<stem>.grid.png` \
+animated background or scene like falling petals, an aurora, a koi pond, rain), first read `{guide}` \
+and two similar examples in `{examples}`, then write the theme (and its shaders or scene) into `{dir}`. \
+Prefer GPU `layers` (built-in or your own WGSL shaders, particles, post-processing) for anything \
+atmospheric. A few seconds after each save, look at `{previews}/<stem>.png` (four moments of it) and \
+read `{previews}/<stem>.txt` (`Fix:` lines, frame cost, frame rate, errors); fix and repeat until it \
+looks good and runs at full rate. If the active theme's scene fails, `{error}` says why. Shapes drawn in code look like \
+illustrations: when the user wants something realistic, ask them for a picture and bring it to \
+life with `\"effects\": \"auto\"` and `\"layers\": \"auto\"`, then add what only you can see (hair, cloth), reading coordinates off `{previews}/<stem>.grid.png` \
 (the guide's \"Realistic themes start from a picture\"). Tell the user to pick the theme in \
 Configuration › Theme › Animated backgrounds.
 ",
@@ -76,14 +80,17 @@ Configuration › Theme › Animated backgrounds.
     )
 }
 
-/// Write the shipped example themes and their scenes into `dir/examples`,
+/// Write the shipped example themes, their scenes and shaders into `dir/examples`,
 /// for agents to read; the app doesn't load themes from there.
 fn write_examples(dir: &Path) {
     let dir = dir.join("examples");
-    for name in crate::shared::backdrop::builtin_scene_names() {
-        if let Some(scene) = crate::shared::backdrop::builtin_scene(name) {
+    for name in backdrop::builtin_scene_names() {
+        if let Some(scene) = backdrop::builtin_scene(name) {
             write_if_changed(&dir.join(format!("{name}.js")), scene);
         }
+    }
+    for (name, code) in backdrop::gpu::SHADERS {
+        write_if_changed(&dir.join(format!("{name}.wgsl")), code);
     }
     for text in crate::shared::themes::example_theme_texts() {
         let Ok(theme) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -92,7 +99,7 @@ fn write_examples(dir: &Path) {
         let Some(name) = theme.get("name").and_then(|name| name.as_str()) else {
             continue;
         };
-        let stem = crate::shared::backdrop::model::file_stem(name);
+        let stem = backdrop::model::file_stem(name);
         write_if_changed(&dir.join(format!("{stem}.json")), text);
     }
 }
@@ -115,10 +122,12 @@ pub fn agent_instructions(prefs: Prefs) -> Option<PathBuf> {
         text.push_str(DEVICES);
     }
     if let Some(dir) = crate::shared::themes::app_themes_dir() {
-        let scenes: Vec<String> = crate::shared::backdrop::builtin_scene_names()
+        let scenes: Vec<String> = backdrop::builtin_scene_names()
             .map(|name| format!("`{name}`"))
             .collect();
-        let guide = THEME_GUIDE.replace("BUILTIN_SCENES", &scenes.join(", "));
+        let guide = THEME_GUIDE
+            .replace("BUILTIN_SCENES", &scenes.join(", "))
+            .replace("SHADER_REFERENCE", &backdrop::gpu::shader_reference());
         if write_if_changed(&dir.join("GUIDE.md"), &guide).is_some() {
             write_examples(&dir);
             text.push_str(&themes(&dir));

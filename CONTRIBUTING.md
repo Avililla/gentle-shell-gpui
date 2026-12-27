@@ -55,7 +55,18 @@ People on the solvers list ([`.github/solvers.txt`](.github/solvers.txt)) merge 
 
 Otherwise the bot answers with what's missing; fix it and write `/solve` again. If you're not on the list, your review still counts: someone on it takes it from there.
 
-Only the repository owner edits the list, from **Actions → Solvers → Run workflow** (add or remove, and the login). It can't change in a pull request: a PR that touches `.github/solvers.txt` is closed automatically.
+Only the repository owner edits the list, from **Actions → Solvers → Run workflow** (add or remove, and the login): the workflow opens a PR with the change and merges it once CI is green. It can't change in any other pull request: a PR that touches `.github/solvers.txt` is closed automatically.
+
+### Running CI from a comment
+
+People on the solvers list also drive a PR's CI with a comment, without write access. Each command acts on the PR's current commit, and the bot answers with what it did:
+
+|Comment|What it does|
+|---|---|
+|`/ci`|Runs the whole CI again. A first-time contributor's run waiting for approval starts too, unless you wrote the PR or it touches sensitive paths: then a maintainer approves it after reading it.|
+|`/retest`|Runs again only the jobs that failed or were cancelled.|
+|`/ci-status`|Lists every check: failing, still running, passing, waiting for approval.|
+|`/ci-cancel`|Cancels the runs still queued or in progress.|
 
 ### For maintainers: where to look
 
@@ -73,7 +84,7 @@ The testing labels are the only state GitHub doesn't track: a maintainer sets th
 
 ## Project rules
 
-- **A string the user reads ships translated.** Interface text lives in `crates/core/locales/` and is drawn with `language::text(cx, "…")`: English is the default and the fallback, Spanish is the second language. Adding, renaming or deleting a key means changing every language file in the same pull request, and `node scripts/check-locales.mjs` (a CI job) fails when the files disagree or when the code asks for a key that does not exist. The same check also fails on new hardcoded text: a string literal given straight to `.label("…")`, `.child("…")`, `.tooltip("…")`, `.title(…)`, `.placeholder(…)`, `.description(…)`, `PopupMenuItem::new(…)` and similar sinks (outside `#[cfg(test)]` and test files). Brands, commands, key names and text that must stay as is go in `scripts/locale-literals.allow.json` with a reason; its `known_untranslated` list is existing debt that can only shrink (an entry whose text is gone fails the check, so delete it when you translate the string). Never translate agent or model output, prompts, Gentle Shell's own messages, or user content; brand names, commands and key syntax stay as they are.
+- **A string the user reads ships translated.** Interface text lives in `crates/core/locales/` and is drawn with `language::text(cx, "…")`: English is the default and the fallback, Spanish is the second language. Adding, renaming or deleting a key means changing every language file in the same pull request, and `node scripts/check-locales.mjs` (a CI job) fails when the files disagree or when the code asks for a key that does not exist. The same check also fails on new hardcoded text: a string literal given straight to `.label("…")`, `.child("…")`, `.tooltip("…")`, `.title(…)`, `.placeholder(…)`, `.description(…)`, a dialog's `.ok_text(…)`, `.cancel_text(…)` or `.message(…)`, `Notification::info(…)` and its `warning`/`success`/`error` siblings, `PopupMenuItem::new(…)` and similar sinks (outside `#[cfg(test)]` and test files); a dialog's buttons and a toast's text must also come from the catalog, not from a `label()`-style call that carries its own English. Brands, commands, key names and text that must stay as is go in `scripts/locale-literals.allow.json` with a reason; its `known_untranslated` list is existing debt that can only shrink (an entry whose text is gone fails the check, so delete it when you translate the string). Never translate agent or model output, prompts, Gentle Shell's own messages, or user content; brand names, commands and key syntax stay as they are.
 - **Spanish text is neutral Spanish.** Use tú forms and no voseo: `Pega`, `Elige`, `tienes`, `Cuando lo pides`, not `Pegá`, `Elegí`, `tenés`, `Cuando lo pedís`; `aquí`, not `acá`.
 - **One PR, one topic.** A bug found along the way goes in its own PR ([ADR 0003](docs/adr/0003-behavior-preserving-refactors.md)).
 - **Changes to `.github/`, `Cargo.*`, `build.rs`, `packaging/` or the updater** need a Code Owner's review ([`docs/security.md`](docs/security.md)).
